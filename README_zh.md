@@ -10,6 +10,8 @@ IDaaS (Identity as a Service) PAM (Privileged Access Management) 客户端 Pytho
 
 ## 功能特性
 
+- 通过 `client.obtain_cloud_account_role_access_credential(role_external_id)` 换取云角色 STS 凭证，使用服务端默认有效期。可显式配置 `duration_seconds`，范围为 900–43200 秒，实际签发时长受云角色限制。
+  请求 30 分钟有效期可运行 [STS 示例](samples/obtain_sts.py) `python samples/obtain_sts.py "<role-external-id>" --duration-seconds 1800`。
 - **凭证管理**：支持检索 API 密钥、OAuth 认证令牌、JWT 认证令牌等凭证
 - **OAuth 2LO / 3LO**：支持 M2M（客户端凭据）与用户联合（授权码）两种授权流程，并提供端到端的 3LO 授权编排
 - **认证令牌生命周期管理**：支持生成、查询、吊销、恢复和验证认证令牌

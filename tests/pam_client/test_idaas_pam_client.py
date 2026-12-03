@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 from Tea.exceptions import TeaException
+from alibabacloud_tea_openapi.exceptions import ClientException as OpenApiClientException
 
 from cloud_idaas.core import (
     ClientException,
@@ -17,6 +18,115 @@ from cloud_idaas.core import (
 )
 from cloud_idaas.pam_client.domain.pam_client_constants import PamClientConstants
 from cloud_idaas.pam_client.idaas_pam_client import IDaaSPamClient
+
+_EXPIRATION = "2099-01-01T00:00:00Z"
+_VENDOR_STS_TOKENS = (
+    ("alibabaCloudStsToken", {
+        "accessKeyId": "id", "accessKeySecret": "key", "securityToken": "token", "expiration": _EXPIRATION,
+    }),
+    ("awsStsToken", {
+        "accessKeyId": "id", "secretAccessKey": "key", "sessionToken": "token", "expiration": _EXPIRATION,
+    }),
+    ("tencentCloudStsToken", {
+        "tmpSecretId": "id", "tmpSecretKey": "key", "token": "token", "expiration": _EXPIRATION,
+    }),
+)
+
+
+@pytest.mark.parametrize("duration", [None, 900, 43200])
+@pytest.mark.parametrize("bearer_token", ["test-token", " test-token\n"])
+def test_obtain_cloud_role_wire_request(duration, bearer_token):
+    provider = Mock()
+    provider.get_bearer_token.return_value = bearer_token
+    client = IDaaSPamClient("example.test", "instance", provider)
+    credential = {"awsStsToken": dict(_VENDOR_STS_TOKENS)["awsStsToken"]}
+    response = {"statusCode": 200, "body": {"cloudAccountRoleAccessCredential": credential}}
+    with patch.object(client._client, "do_roarequest", return_value=response) as send:
+        body = client.obtain_cloud_account_role_access_credential(" role ", duration)
+    assert body.cloud_account_role_access_credential.aws_sts_token.session_token == "token"
+    args = send.call_args.args
+    assert args[5] == "/v2/instance/cloudAccountRoles/_/actions/obtainAccessCredential"
+    assert args[7].headers["Authorization"] == "Bearer test-token"
+    expected = {"cloudAccountRoleExternalId": "role"}
+    if duration is not None:
+        expected["durationSeconds"] = str(duration)
+    assert args[7].query == expected
+
+
+@pytest.mark.parametrize("role,duration", [(" ", None), ("r", 899), ("r", 43201), ("r", 900.0)])
+def test_obtain_cloud_role_rejects_invalid_arguments(role, duration):
+    client = IDaaSPamClient("example.test", "instance", Mock())
+    with pytest.raises(ValueError):
+        client.obtain_cloud_account_role_access_credential(role, duration)
+
+
+@pytest.mark.parametrize("token", [None, "", " \t "])
+def test_obtain_cloud_role_does_not_send_without_bearer_token(token):
+    provider = Mock()
+    provider.get_bearer_token.return_value = token
+    client = IDaaSPamClient("example.test", "instance", provider)
+
+    with patch.object(client._client, "do_roarequest") as send:
+        with pytest.raises(IDaaSUnexpectedException, match="did not return a bearer token"):
+            client.obtain_cloud_account_role_access_credential("role", 900)
+
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("status,body", [(503, {}), (200, {}), (200, None)])
+def test_obtain_cloud_role_rejects_invalid_response(status, body):
+    provider = Mock()
+    provider.get_bearer_token.return_value = "test-token"
+    client = IDaaSPamClient("example.test", "instance", provider)
+    with patch.object(client._client, "do_roarequest", return_value={"statusCode": status, "body": body}):
+        with pytest.raises(IDaaSUnexpectedException):
+            client.obtain_cloud_account_role_access_credential("role")
+
+
+@pytest.mark.parametrize("name,token", _VENDOR_STS_TOKENS)
+def test_obtain_cloud_role_accepts_each_complete_vendor_token(name, token):
+    provider = Mock()
+    provider.get_bearer_token.return_value = "test-token"
+    client = IDaaSPamClient("example.test", "instance", provider)
+    credential = {name: token}
+    response = {"statusCode": 200, "body": {"cloudAccountRoleAccessCredential": credential}}
+    with patch.object(client._client, "do_roarequest", return_value=response):
+        body = client.obtain_cloud_account_role_access_credential("role")
+    assert body.cloud_account_role_access_credential.to_map() == credential
+
+
+@pytest.mark.parametrize("credential", [
+    {},
+    {"accessCredentialExpiresAt": 4102444800},
+    {"awsStsToken": {}},
+    {"awsStsToken": {"sessionToken": "token"}},
+    {"alibabaCloudStsToken": {**dict(_VENDOR_STS_TOKENS)["alibabaCloudStsToken"], "securityToken": " "}},
+    {"tencentCloudStsToken": {**dict(_VENDOR_STS_TOKENS)["tencentCloudStsToken"], "expiration": None}},
+])
+def test_obtain_cloud_role_rejects_incomplete_sts_tokens(credential):
+    provider = Mock()
+    provider.get_bearer_token.return_value = "test-token"
+    client = IDaaSPamClient("example.test", "instance", provider)
+    response = {"statusCode": 200, "body": {"cloudAccountRoleAccessCredential": credential}}
+    with patch.object(client._client, "do_roarequest", return_value=response):
+        with pytest.raises(IDaaSUnexpectedException, match="missing a complete STS token"):
+            client.obtain_cloud_account_role_access_credential("role")
+
+
+@pytest.mark.parametrize("status_field", ["native", "body"])
+def test_obtain_cloud_role_converts_http_403_with_text_error_code(status_field):
+    provider = Mock()
+    provider.get_bearer_token.return_value = "test-token"
+    client = IDaaSPamClient("example.test", "instance", provider)
+    if status_field == "native":
+        upstream = OpenApiClientException(status_code=403, code="Forbidden", request_id="request-1")
+    else:
+        upstream = TeaException({"code": "Forbidden", "data": {"statusCode": 403, "request_id": "request-1"}})
+    with patch.object(client._client, "do_roarequest", side_effect=upstream):
+        with pytest.raises(ClientException, match="Forbidden") as error:
+            client.obtain_cloud_account_role_access_credential("role", 900)
+    assert error.value.__cause__ is upstream
+    assert "request-1" in str(error.value)
 
 
 class TestIDaaSPamClientInitialization:

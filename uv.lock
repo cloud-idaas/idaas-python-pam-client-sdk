@@ -512,7 +512,7 @@ wheels = [
 
 [[package]]
 name = "cloud-idaas-pam-client"
-version = "0.0.3b0"
+version = "0.0.4b0"
 source = { editable = "." }
 dependencies = [
     { name = "alibabacloud-eiam-developerapi20220225" },

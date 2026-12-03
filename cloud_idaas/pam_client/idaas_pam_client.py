@@ -82,23 +82,21 @@ class IDaaSPamClient:
         return real_endpoint
 
     def _handle_tea_exception(self, e: TeaException, operation: str):
-        # Extract status code from e.code or e.data.statusCode
         status_code = 0
-        if e.code:
+        data = e.data if isinstance(e.data, dict) else {}
+        for candidate in (getattr(e, "status_code", None), data.get("statusCode"), e.code):
             try:
-                status_code = int(e.code)
+                parsed = int(candidate)
             except (ValueError, TypeError):
-                status_code = 0
-        elif e.data and "statusCode" in e.data:
-            try:
-                status_code = int(e.data["statusCode"])
-            except (ValueError, TypeError):
-                status_code = 0
+                continue
+            if 100 <= parsed <= 599:
+                status_code = parsed
+                break
 
         if status_code >= 400 and status_code < 500:
-            error_code = e.data.get("error") if e.data else None
-            error_description = e.data.get("error_description") if e.data else None
-            request_id = e.data.get("request_id") if e.data else None
+            error_code = data.get("error") or e.code
+            error_description = data.get("error_description") or e.message
+            request_id = data.get("request_id") or getattr(e, "request_id", None)
             message = f"Error code: {error_code}, error description: {error_description}, request id: {request_id}"
             raise ClientException(error_code, message, request_id) from e
         elif status_code >= 500:
@@ -111,6 +109,57 @@ class IDaaSPamClient:
     def _handle_exception(self, e: Exception, operation: str):
         logger.error(f"Error occurred while {operation}: {e}")
         raise IDaaSUnexpectedException(str(e), e) from e
+
+    def obtain_cloud_account_role_access_credential(
+        self, role_external_id: str, duration_seconds: Optional[int] = None,
+    ) -> eiam_models.ObtainCloudAccountRoleAccessCredentialResponseBody:
+        """Obtain a role credential, optionally requesting a 900–43200 second session.
+
+        Raises:
+            IDaaSUnexpectedException: If the bearer token is missing or the response is invalid.
+        """
+        if not isinstance(role_external_id, str) or not role_external_id.strip():
+            raise ValueError("role_external_id must be a nonblank string")
+        if duration_seconds is not None and (
+            not isinstance(duration_seconds, int) or not 900 <= duration_seconds <= 43200
+        ):
+            raise ValueError("duration_seconds must be an integer between 900 and 43200")
+        try:
+            bearer_token = (self._credential_provider.get_bearer_token() or "").strip()
+            if not bearer_token:
+                raise IDaaSUnexpectedException("Credential provider did not return a bearer token")
+            request = eiam_models.ObtainCloudAccountRoleAccessCredentialRequest(
+                cloud_account_role_external_id=role_external_id.strip(), duration_seconds=duration_seconds,
+            )
+            headers = eiam_models.ObtainCloudAccountRoleAccessCredentialHeaders(
+                authorization=f"{HttpConstants.BEARER} {bearer_token}"
+            )
+            response = self._client.obtain_cloud_account_role_access_credential_with_options(
+                self._idaas_instance_id, request, headers, RuntimeOptions()
+            )
+            if (
+                response.status_code != PamClientConstants.STATUS_CODE_200
+                or response.body is None
+                or response.body.cloud_account_role_access_credential is None
+            ):
+                raise IDaaSUnexpectedException("Invalid cloud role credential response")
+            credential = response.body.cloud_account_role_access_credential.to_map()
+            token_fields = (
+                ("alibabaCloudStsToken", ("accessKeyId", "accessKeySecret", "securityToken", "expiration")),
+                ("awsStsToken", ("accessKeyId", "secretAccessKey", "sessionToken", "expiration")),
+                ("tencentCloudStsToken", ("tmpSecretId", "tmpSecretKey", "token", "expiration")),
+            )
+            for name, fields in token_fields:
+                token = credential.get(name, {})
+                if all(isinstance(token.get(field), str) and token[field].strip() for field in fields):
+                    return response.body
+            raise IDaaSUnexpectedException("Cloud role credential response is missing a complete STS token")
+        except TeaException as e:
+            self._handle_tea_exception(e, "obtaining cloud role credential")
+        except IDaaSUnexpectedException:
+            raise
+        except Exception as e:
+            self._handle_exception(e, "obtaining cloud role credential")
 
     def get_api_key(self, credential_identifier: str) -> Optional[str]:
         try:

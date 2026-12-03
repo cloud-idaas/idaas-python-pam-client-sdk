@@ -10,6 +10,8 @@ Python SDK for IDaaS (Identity as a Service) PAM (Privileged Access Management) 
 
 ## Features
 
+- Request cloud-role STS credentials with `client.obtain_cloud_account_role_access_credential(role_external_id)` to use the server default. Set `duration_seconds` explicitly to request 900 to 43200 seconds, subject to the cloud role's limit.
+  To request a 30-minute session with the [STS sample](samples/obtain_sts.py), run `python samples/obtain_sts.py "<role-external-id>" --duration-seconds 1800`.
 - **Credential Management**: Support for retrieving API Keys, OAuth authentication tokens, JWT authentication tokens, and other credentials
 - **OAuth 2LO / 3LO**: Support for both M2M (client credentials) and user federation (authorization code) flows, including an end-to-end 3LO authorization helper
 - **Authentication Token Lifecycle Management**: Support for generating, querying, revoking, reinstating, and validating authentication tokens
