@@ -20,7 +20,7 @@ Python SDK for IDaaS (Identity as a Service) PAM (Privileged Access Management) 
 
 - Python >= 3.9
 - Dependencies:
-  - cloud-idaas-core >= 0.0.4b0
+  - cloud-idaas-core >= 0.0.7b0
   - alibabacloud-eiam-developerapi20220225 >= 1.8.0
 
 ## Installation
@@ -31,6 +31,8 @@ pip install cloud-idaas-pam-client
 
 [Latest Version](https://pypi.org/project/cloud-idaas-pam-client/)
 
+When logging a PAM exception, record `error_code`, `request_id` and `status_code` when present. The SDK redacts credential values in `error_message`. A request ID is available when the transport exposes it to the SDK.
+
 ## Quick Start
 
 > **Important**: Before using this SDK, you need to complete the initialization configuration of cloud-idaas-core-sdk.
@@ -38,7 +40,7 @@ pip install cloud-idaas-pam-client
 
 ### 1. Configuration File
 
-Create a configuration file at `~/.cloud_idaas/client_config.json`:
+Create a configuration file at `~/.cloud_idaas/client-config.json`:
 
 ```json
 {
@@ -46,8 +48,8 @@ Create a configuration file at `~/.cloud_idaas/client_config.json`:
     "clientId": "your-client-id",
     "issuer": "your-idaas-issuer-url",
     "tokenEndpoint": "your-idaas-token-endpoint",
-    "scope": "your-requested-scope",
-    "developerApiEndpoint": "your-developer-api-endpoint",
+    "scope": "your-audience|your-permission",
+    "developerApiEndpoint": "https://your-pam-endpoint.example.com",
     "authnConfiguration": {
         "identityType": "CLIENT",
         "authnMethod": "CLIENT_SECRET_POST",
@@ -55,6 +57,8 @@ Create a configuration file at `~/.cloud_idaas/client_config.json`:
     }
 }
 ```
+
+Replace `scope` with the granted audience and permission. The PAM endpoint accepts a hostname or an HTTPS URL.
 
 ### 2. Environment Variables
 
@@ -78,7 +82,7 @@ pam_client = IDaaSPamClient()
 
 # Get API Key
 api_key = pam_client.get_api_key("your-credential-identifier")
-print(f"API Key: {api_key}")
+print(f"API key obtained {bool(api_key)}")
 ```
 
 ## API Reference
@@ -97,7 +101,15 @@ Response:
 
 | **Parameter** | **Type** | **Always Returned** | **Description** |
 | --- | --- | --- | --- |
-| api_key | str | Yes | The content of the API Key.<br>* Note: Contains sensitive information. |
+| api_key | Optional[str] | Yes | The API key, or `None` when PAM explicitly reports no API key or returns an OAuth client credential. API keys contain sensitive information. |
+
+Invalid responses raise `CredentialException`.
+
+### obtain_cloud_account_role_access_credential
+
+Call `obtain_cloud_account_role_access_credential(role_external_id, duration_seconds=None)` to obtain STS credentials for a cloud account role. Pass the role's external ID as configured in PAM. The optional `duration_seconds` accepts 900–43200 seconds. Omit it to use the PAM default.
+
+The returned `cloud_account_role_access_credential` contains the STS fields for the cloud provider. Invalid arguments raise `ValueError`. When handling a PAM error, record the available `error_code`, `request_id`, and `status_code`. See the [STS example](samples/obtain_sts.py).
 
 ### fetch_oauth_authentication_token
 
@@ -128,7 +140,7 @@ Request Parameters:
 | **Parameter** | **Type** | **Required** | **Description** |
 | --- | --- | --- | --- |
 | credential_provider_identifier | str | Yes | The business identifier of the credential provider. |
-| authorization_flow | str | Yes | The OAuth authorization flow type.<br>* Values: `PamClientConstants.OAUTH_AUTHORIZATION_FLOW_M2M` (`m2m`, i.e. 2LO / client_credentials), `PamClientConstants.OAUTH_AUTHORIZATION_FLOW_USER_FEDERATION` (`user_federation`, i.e. 3LO / authorization_code). |
+| authorization_flow | str | Yes | Expected OAuth flow for SDK validation. PAM selects the actual flow from the credential provider configuration.<br>* Values: `PamClientConstants.OAUTH_AUTHORIZATION_FLOW_M2M` (`m2m`, i.e. 2LO / client_credentials), `PamClientConstants.OAUTH_AUTHORIZATION_FLOW_USER_FEDERATION` (`user_federation`, i.e. 3LO / authorization_code). |
 | scope | str | No | The scope in OAuth protocol. Multiple scopes should be separated by spaces. |
 | force_authentication | bool | No | Whether to force re-authorization, ignoring any existing valid token. Defaults to `false`. |
 | custom_parameters | Dict[str, str] | No | Custom key-value pairs appended to the query parameters of the OAuth authorization URL.<br>* For example, Google's `access_type=offline` and `prompt=consent`. |
@@ -190,7 +202,7 @@ Response: `OAuthAuthorizationSessionResponse`
 
 Purpose: The end-to-end 3LO method. It automatically performs the full flow internally: initiate authorization -> notify the authorization URL via callback -> poll and wait -> retrieve the token. Suitable for Agent / CLI scenarios without complex UI interaction.
 > **Note**: This API requires the Bearer Token to be a user-auth Access Token.
->**Blocking behavior**: This is a synchronous, blocking method that blocks the calling thread while polling (up to 180 seconds). If you need non-blocking behavior, use the atomic methods to orchestrate the flow yourself, or call this method in a separate thread.
+> **Blocking behavior**. This method is synchronous. After polling starts, the SDK checks a 180-second budget before each wait. In-flight requests use their own HTTP timeouts, so the full call can take longer. Use the atomic methods to control waiting yourself.
 
 Request Parameters:
 
@@ -201,7 +213,7 @@ Request Parameters:
 | scope | str | No | The scope in OAuth protocol. Multiple scopes should be separated by spaces. |
 | force_authentication | bool | No | Whether to force re-authorization, ignoring any existing valid token. Defaults to `false`. |
 | custom_parameters | Dict[str, str] | No | Custom key-value pairs appended to the query parameters of the OAuth authorization URL. |
-| max_polling_retries | int | No | The maximum number of polls, defaulting to 60.<br>* The polling interval is fixed at 3 seconds (not configurable).<br>* There is an internal hard timeout of 180 seconds: even if `polling interval x max retries` exceeds 180 seconds, polling stops after 180 seconds and a timeout exception is raised. |
+| max_polling_retries | int | No | Maximum polls, default 60, with a 3-second wait per poll. Exhausting the budget or retries raises `polling_timeout`. |
 
 Response: `OAuthAuthenticationTokenResponse` (same structure as `fetch_oauth_authentication_token_v2`)
 
@@ -290,7 +302,7 @@ Request Parameters:
 | **Parameter** | **Type** | **Required** | **Description** |
 | --- | --- | --- | --- |
 | consumer_id | str | Yes | The consumer ID of the authentication token. |
-| credential_provider_id | str | Yes | The credential provider identifier. |
+| credential_provider_identifier | str | Yes | The business identifier of the credential provider. |
 | next_token | str | No | Pagination token for the next page starting position index. |
 | max_results | int | No | Maximum number of records to return in this query. |
 | revoked | bool | No | Whether the authentication token has been revoked. |
@@ -358,7 +370,7 @@ Request Parameters:
 | **Parameter** | **Type** | **Required** | **Description** |
 | --- | --- | --- | --- |
 | consumer_id | str | Yes | The consumer ID of the authentication token. |
-| credential_provider_id | str | Yes | The credential provider identifier. |
+| credential_provider_identifier | str | Yes | The credential provider identifier. |
 
 Response:
 None
@@ -386,7 +398,7 @@ Request Parameters:
 | **Parameter** | **Type** | **Required** | **Description** |
 | --- | --- | --- | --- |
 | consumer_id | str | Yes | The consumer ID of the authentication token. |
-| credential_provider_id | str | Yes | The credential provider identifier. |
+| credential_provider_identifier | str | Yes | The credential provider identifier. |
 
 Response:
 None
@@ -410,7 +422,7 @@ pam_client = IDaaSPamClient()
 # Get API Key
 api_key = pam_client.get_api_key("your-credential-identifier")
 
-print(f"API Key: {api_key}")
+print(f"API key obtained {bool(api_key)}")
 ```
 
 ### Get API Key (Based on Token Exchange)
@@ -460,7 +472,7 @@ pam_client: IDaaSPamClient = (
 # Get API Key
 api_key: str = pam_client.get_api_key("your-credential-identifier")
 
-print(f"API Key: {api_key}")
+print(f"API key obtained {bool(api_key)}")
 ```
 
 ### Fetch OAuth Authentication Token
@@ -487,7 +499,9 @@ token = pam_client.fetch_oauth_authentication_token("your-credential-identifier"
 print(f"OAuth Token: {token}")
 ```
 
-### Fetch OAuth Authentication Token (2LO, recommended)
+### Fetch OAuth Authentication Token (2LO, legacy)
+
+The 2LO and 3LO methods are retained for existing callers and are outside the current beta support scope.
 
 Use `fetch_oauth_authentication_token_v2` and explicitly specify the `m2m` flow.
 
@@ -508,12 +522,12 @@ response = pam_client.fetch_oauth_authentication_token_v2(
 )
 
 if response and response.has_oauth_access_token_content():
-    print(f"Access Token: {response.oauth_access_token_content.access_token_value}")
+    print(f"Access token obtained {bool(response.oauth_access_token_content.access_token_value)}")
     print(f"Token Type: {response.oauth_access_token_content.token_type}")
     print(f"Scope: {response.oauth_access_token_content.scope}")
 ```
 
-### OAuth 3LO Authorization (end-to-end mode, recommended)
+### OAuth 3LO Authorization (end-to-end mode, legacy)
 
 `poll_oauth_authentication_token` encapsulates the full 3LO flow: initiate authorization -> notify the authorization URL via callback -> poll and wait for the user to authorize -> retrieve the token. Suitable for Agent / CLI scenarios.
 
@@ -568,7 +582,7 @@ response = pam_client.poll_oauth_authentication_token(
 # )
 
 if response and response.has_oauth_access_token_content():
-    print(f"Access Token: {response.oauth_access_token_content.access_token_value}")
+    print(f"Access token obtained {bool(response.oauth_access_token_content.access_token_value)}")
 ```
 
 ### OAuth 3LO Authorization (atomic mode)
@@ -612,17 +626,22 @@ response = pam_client.fetch_oauth_authentication_token_v2(
     authorization_flow=PamClientConstants.OAUTH_AUTHORIZATION_FLOW_USER_FEDERATION,
 )
 
+if response is None:
+    raise RuntimeError("PAM returned no authorization result")
+
 if response.has_oauth_access_token_content():
     # 2. The token is already available, use it directly
-    print(f"Access Token: {response.oauth_access_token_content.access_token_value}")
+    print(f"Access token obtained {bool(response.oauth_access_token_content.access_token_value)}")
 else:
     # 3. User authorization is required: show the URL and poll the session status
     session = response.oauth_authorization_session
+    if session is None or not session.session_uri:
+        raise RuntimeError("PAM returned no queryable authorization session")
     print(f"Please open the following URL in a browser to authorize:\n{session.authorization_url}")
 
-    while True:
+    for _ in range(PamClientConstants.DEFAULT_MAX_POLLING_RETRIES):
         session_response = pam_client.get_oauth_authorization_session(session.session_uri)
-        status = session_response.session_status
+        status = session_response.session_status if session_response else None
         print(f"Authorization session status: {status}")
         if status == PamClientConstants.SESSION_STATUS_COMPLETED:
             break
@@ -632,13 +651,17 @@ else:
         ):
             raise RuntimeError(f"Authorization not completed: {status}")
         time.sleep(PamClientConstants.DEFAULT_POLLING_INTERVAL_SECONDS)
+    else:
+        raise TimeoutError("Authorization session polling limit reached")
 
     # 4. Authorization completed, fetch the token again
     final = pam_client.fetch_oauth_authentication_token_v2(
         credential_provider_identifier=credential_provider_identifier,
         authorization_flow=PamClientConstants.OAUTH_AUTHORIZATION_FLOW_USER_FEDERATION,
     )
-    print(f"Access Token: {final.oauth_access_token_content.access_token_value}")
+    if final is None or not final.has_oauth_access_token_content():
+        raise RuntimeError("PAM returned no access token after authorization")
+    print(f"Access token obtained {bool(final.oauth_access_token_content.access_token_value)}")
 ```
 
 ### Generate JWT Authentication Token
@@ -677,8 +700,7 @@ jwt_token_response: JwtTokenResponse = pam_client.generate_jwt_authentication_to
 print(f"Authentication Token Id: {jwt_token_response.authentication_token_id}")
 print(f"Consumer Type: {jwt_token_response.consumer_type}")
 print(f"Consumer ID: {jwt_token_response.consumer_id}")
-print(f"JWT Token: {jwt_token_response.jwt_content.jwt_value}")
-print(f"Derived Short Token: {jwt_token_response.jwt_content.derived_short_token}")
+print(f"JWT obtained {bool(jwt_token_response.jwt_content.jwt_value)}")
 ```
 
 ### Obtain JWT Authentication Token
@@ -699,8 +721,7 @@ jwt_content = pam_client.obtain_jwt_authentication_token(
     "your-authentication-token-id"
 )
 
-print(f"JWT: {jwt_content.jwt_value}")
-print(f"Derived Short Token: {jwt_content.derived_short_token}")
+print(f"JWT obtained {bool(jwt_content.jwt_value)}")
 ```
 
 ### Obtain JWT Authentication Token by Derived Short Token
@@ -720,8 +741,7 @@ jwt_content = pam_client.obtain_jwt_authentication_token_by_derived_short_token(
     "your-derived-short-token"
 )
 
-print(f"JWT: {jwt_content.jwt_value}")
-print(f"Derived Short Token: {jwt_content.derived_short_token}")
+print(f"JWT obtained {bool(jwt_content.jwt_value)}")
 ```
 
 ### List Authentication Tokens
@@ -876,6 +896,10 @@ pam_client.reinstate_authentication_token_by_consumer(
 
 - **Email**: cloudidaas@list.alibaba-inc.com
 - **Issue Feedback**: Please submit an Issue if you have any questions or suggestions
+
+## Maintainers
+
+See [Releasing](RELEASING.md) for the GitHub and PyPI release steps.
 
 ## License
 

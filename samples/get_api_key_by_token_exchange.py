@@ -43,7 +43,7 @@ def get_api_key_by_token_exchange(subject_token: str):
 
     # Get API Key
     api_key: str = pam_client.get_api_key("test_api_key")
-    print(f"API Key: {api_key}")
+    print(f"API key obtained {bool(api_key)}")
 
     return api_key
 

@@ -28,7 +28,7 @@ def test_fetch_oauth_authentication_token(pam_client: IDaaSPamClient, credential
         scope=None,  # Use default scope
     )
     if access_token:
-        print(f"  access_token: {access_token[:50]}...")
+        print(f"Access token obtained {bool(access_token)}")
     else:
         print("  No OAuth authentication token obtained")
     return access_token
@@ -57,8 +57,7 @@ def test_generate_jwt_authentication_token(
         print(f"  authentication_token_id: {jwt_response.authentication_token_id}")
         print(f"  consumer_type: {jwt_response.consumer_type}")
         print(f"  consumer_id: {jwt_response.consumer_id}")
-        print(f"  jwt_value: {jwt_response.jwt_content.jwt_value[:80]}...")
-        print(f"  derived_short_token: {jwt_response.jwt_content.derived_short_token}")
+        print(f"JWT obtained {bool(jwt_response.jwt_content.jwt_value)}")
     else:
         print("  Failed to generate JWT authentication token")
     return jwt_response
@@ -72,8 +71,7 @@ def test_obtain_jwt_authentication_token(pam_client: IDaaSPamClient, consumer_id
         authentication_token_id=authentication_token_id,
     )
     if jwt_content:
-        print(f"  jwt_value: {jwt_content.jwt_value[:80]}...")
-        print(f"  derived_short_token: {jwt_content.derived_short_token}")
+        print(f"JWT obtained {bool(jwt_content.jwt_value)}")
     else:
         print("  No JWT found")
     return jwt_content
@@ -86,8 +84,7 @@ def test_obtain_jwt_by_derived_short_token(pam_client: IDaaSPamClient, derived_s
         derived_short_token=derived_short_token,
     )
     if jwt_content:
-        print(f"  jwt_value: {jwt_content.jwt_value[:80]}...")
-        print(f"  derived_short_token: {jwt_content.derived_short_token}")
+        print(f"JWT obtained {bool(jwt_content.jwt_value)}")
     else:
         print("  No JWT found")
     return jwt_content

@@ -20,3 +20,4 @@ class OAuthAuthorizationSessionResponse:
     authentication_token_id: Optional[str] = None  # returned when status=completed
     error_code: Optional[str] = None  # returned when status=failed
     error_description: Optional[str] = None  # returned when status=failed
+    request_id: Optional[str] = None

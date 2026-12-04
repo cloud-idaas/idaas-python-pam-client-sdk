@@ -48,14 +48,16 @@ def run_atomic_3lo_sample(pam_client: IDaaSPamClient, credential_provider_identi
 
     # 2. Token already available -> use it directly.
     if response.has_oauth_access_token_content():
-        print(f"  access_token: {response.oauth_access_token_content.access_token_value[:50]}...")
+        print(f"Access token obtained {bool(response.oauth_access_token_content.access_token_value)}")
         return
 
     # 3. User authorization required -> show the URL and poll the session.
     session = response.oauth_authorization_session
+    if session is None or not session.session_uri:
+        raise RuntimeError("PAM returned no queryable authorization session")
     print(f"  Please open this URL in a browser to authorize:\n    {session.authorization_url}")
 
-    while True:
+    for _ in range(PamClientConstants.DEFAULT_MAX_POLLING_RETRIES):
         session_status = pam_client.get_oauth_authorization_session(session.session_uri)
         status = session_status.session_status if session_status else None
         print(f"  session status: {status}")
@@ -68,6 +70,8 @@ def run_atomic_3lo_sample(pam_client: IDaaSPamClient, credential_provider_identi
             print(f"  authorization not completed: {status}")
             return
         time.sleep(PamClientConstants.DEFAULT_POLLING_INTERVAL_SECONDS)
+    else:
+        raise TimeoutError("Authorization session polling limit reached")
 
     # 4. Authorization completed -> fetch the token.
     final = pam_client.fetch_oauth_authentication_token_v2(
@@ -75,7 +79,7 @@ def run_atomic_3lo_sample(pam_client: IDaaSPamClient, credential_provider_identi
         authorization_flow=PamClientConstants.OAUTH_AUTHORIZATION_FLOW_USER_FEDERATION,
     )
     if final and final.has_oauth_access_token_content():
-        print(f"  access_token: {final.oauth_access_token_content.access_token_value[:50]}...")
+        print(f"Access token obtained {bool(final.oauth_access_token_content.access_token_value)}")
 
 
 def run_end_to_end_3lo_sample(pam_client: IDaaSPamClient, credential_provider_identifier: str):
@@ -97,7 +101,7 @@ def run_end_to_end_3lo_sample(pam_client: IDaaSPamClient, credential_provider_id
         on_authorization_url=on_authorization_url,
     )
     if response and response.has_oauth_access_token_content():
-        print(f"  access_token: {response.oauth_access_token_content.access_token_value[:50]}...")
+        print(f"Access token obtained {bool(response.oauth_access_token_content.access_token_value)}")
     else:
         print("  No OAuth authentication token obtained")
 

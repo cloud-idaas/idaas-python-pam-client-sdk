@@ -9,7 +9,7 @@ def loop_sample():
     while True:
         pam_client = IDaaSPamClient()
         api_key = pam_client.get_api_key("test_api_key")
-        print(f"Api Key: {api_key}")
+        print(f"API key obtained {bool(api_key)}")
         time.sleep(10)
 
 

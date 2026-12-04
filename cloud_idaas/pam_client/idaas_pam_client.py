@@ -2,22 +2,22 @@ import logging
 import time
 import warnings
 from typing import Callable, Optional
+from urllib.parse import urlsplit
 
 from alibabacloud_eiam_developerapi20220225 import models as eiam_models
-from alibabacloud_eiam_developerapi20220225.client import Client
-from alibabacloud_tea_openapi import models as open_api_models
 from darabonba.runtime import RuntimeOptions
-from Tea.exceptions import TeaException
 
 from cloud_idaas.core import (
     ClientException,
     ConfigException,
+    CredentialException,
     HttpConstants,
     IDaaSCredentialProvider,
     IDaaSCredentialProviderFactory,
     IDaaSUnexpectedException,
 )
 
+from ._diagnostics import log_failure, public_error, request_id, safe_message
 from .domain.authentication_token import AuthenticationToken
 from .domain.jwt_content import JwtContent
 from .domain.jwt_token_response import JwtTokenResponse
@@ -38,85 +38,81 @@ class IDaaSPamClient:
         idaas_instance_id: Optional[str] = None,
         credential_provider: Optional[IDaaSCredentialProvider] = None,
     ):
-        self._developer_api_endpoint = self._get_developer_api_endpoint(developer_api_endpoint)
-        if self._developer_api_endpoint is None:
-            raise ConfigException("DeveloperApiEndpoint can not be empty")
-        self._idaas_instance_id = (
-            idaas_instance_id
-            if idaas_instance_id is not None
-            else IDaaSCredentialProviderFactory.get_idaas_instance_id()
-        )
-        if self._idaas_instance_id is None:
+        factory = IDaaSCredentialProviderFactory
+        if developer_api_endpoint is not None:
+            developer_api_endpoint = self._get_developer_api_endpoint(developer_api_endpoint)
+        uses_default_identity = developer_api_endpoint is None or idaas_instance_id is None
+        identity = factory.get_client_config() if uses_default_identity else None
+        endpoint = developer_api_endpoint if developer_api_endpoint is not None else identity.developer_api_endpoint
+        instance_id = idaas_instance_id if idaas_instance_id is not None else identity.idaas_instance_id
+        self._developer_api_endpoint = self._get_developer_api_endpoint(endpoint)
+        if not isinstance(instance_id, str) or not instance_id.strip():
             raise ConfigException("IDaasInstanceId can not be empty")
-        self._credential_provider = (
-            credential_provider
-            if credential_provider is not None
-            else IDaaSCredentialProviderFactory.get_idaas_credential_provider_by_scope(PamClientConstants.SCOPE)
-        )
-        if self._credential_provider is None:
+        self._idaas_instance_id = instance_id
+        if credential_provider is None:
+            credential_provider = factory.get_idaas_credential_provider_by_scope(PamClientConstants.SCOPE)
+            if identity is not None and self._identity_key(identity) != self._identity_key(factory.get_client_config()):
+                raise ConfigException("PamIdentityChanged", "Core identity changed while creating the PAM client")
+        if credential_provider is None:
             raise ConfigException("CredentialProvider can not be empty")
+        self._credential_provider = credential_provider
 
         try:
-            config = open_api_models.Config()
+            # The OpenAPI client imports a library that reads cloud credentials at import time.
+            from alibabacloud_tea_openapi.models import Config
+
+            from ._developer_api_client import DeveloperApiClient
+
+            config = Config()
             config.endpoint = self._developer_api_endpoint
-            self._client = Client(config)
-        except Exception as e:
-            logger.error(f"Error occurred while creating IDaaSPamClient: {e}")
-            raise ConfigException(str(e)) from e
-
-    def _get_developer_api_endpoint(self, developer_api_endpoint: Optional[str]) -> Optional[str]:
-        real_endpoint = (
-            developer_api_endpoint
-            if developer_api_endpoint is not None
-            else IDaaSCredentialProviderFactory.get_developer_api_endpoint()
-        )
-
-        if real_endpoint is None or real_endpoint.strip() == "":
-            return real_endpoint
-
-        if real_endpoint.startswith("https://"):
-            real_endpoint = real_endpoint[8:]
-        elif real_endpoint.startswith("http://"):
-            real_endpoint = real_endpoint[7:]
-
-        return real_endpoint
-
-    def _handle_tea_exception(self, e: TeaException, operation: str):
-        status_code = 0
-        data = e.data if isinstance(e.data, dict) else {}
-        for candidate in (getattr(e, "status_code", None), data.get("statusCode"), e.code):
-            try:
-                parsed = int(candidate)
-            except (ValueError, TypeError):
-                continue
-            if 100 <= parsed <= 599:
-                status_code = parsed
-                break
-
-        if status_code >= 400 and status_code < 500:
-            error_code = data.get("error") or e.code
-            error_description = data.get("error_description") or e.message
-            request_id = data.get("request_id") or getattr(e, "request_id", None)
-            message = f"Error code: {error_code}, error description: {error_description}, request id: {request_id}"
-            raise ClientException(error_code, message, request_id) from e
-        elif status_code >= 500:
-            logging.error(f"Server Error Message: {e}")
-            raise e
+            self._client = DeveloperApiClient(config)
+        except Exception as error:
+            cause = public_error(error, "creating the PAM client")
+            failure = ConfigException(cause.error_code, cause.error_message)
+            failure.request_id, failure.status_code = cause.request_id, getattr(cause, "status_code", None)
         else:
-            logging.error(f"Error occurred while {operation}: {e}")
-            raise e
+            return
+        raise failure
 
-    def _handle_exception(self, e: Exception, operation: str):
-        logger.error(f"Error occurred while {operation}: {e}")
-        raise IDaaSUnexpectedException(str(e), e) from e
+    @staticmethod
+    def _identity_key(config):
+        return config.developer_api_endpoint, config.idaas_instance_id, config.client_id, config.token_endpoint
+
+    @staticmethod
+    def _get_developer_api_endpoint(endpoint: str) -> str:
+        if not isinstance(endpoint, str) or not endpoint.strip():
+            raise ConfigException("DeveloperApiEndpoint can not be empty")
+        try:
+            url = urlsplit(endpoint if "://" in endpoint else "https://" + endpoint)
+            _ = url.port
+        except ValueError:
+            raise ConfigException("PAM Developer API endpoint must be a valid HTTPS endpoint") from None
+        if (
+            url.scheme != "https"
+            or not url.hostname
+            or url.username is not None
+            or url.path not in ("", "/")
+            or url.query
+            or url.fragment
+            or any(character.isspace() for character in endpoint)
+        ):
+            raise ConfigException("PAM Developer API endpoint must be a valid HTTPS endpoint")
+        return url.netloc
 
     def obtain_cloud_account_role_access_credential(
         self, role_external_id: str, duration_seconds: Optional[int] = None,
     ) -> eiam_models.ObtainCloudAccountRoleAccessCredentialResponseBody:
-        """Obtain a role credential, optionally requesting a 900–43200 second session.
+        """Obtain STS credentials for a PAM cloud account role.
+
+        Pass the role's external ID and optionally request a 900–43200 second
+        session. Omitting the duration uses the PAM default.
 
         Raises:
-            IDaaSUnexpectedException: If the bearer token is missing or the response is invalid.
+            ValueError: The external ID or requested duration is invalid.
+            ClientException: The identity provider or PAM rejected the request.
+            ServerException: The identity provider or PAM returned a server error.
+            CredentialException: The transport returned an invalid response.
+            IDaaSUnexpectedException: No bearer token or complete STS credential was returned.
         """
         if not isinstance(role_external_id, str) or not role_external_id.strip():
             raise ValueError("role_external_id must be a nonblank string")
@@ -154,48 +150,40 @@ class IDaaSPamClient:
                 if all(isinstance(token.get(field), str) and token[field].strip() for field in fields):
                     return response.body
             raise IDaaSUnexpectedException("Cloud role credential response is missing a complete STS token")
-        except TeaException as e:
-            self._handle_tea_exception(e, "obtaining cloud role credential")
-        except IDaaSUnexpectedException:
-            raise
-        except Exception as e:
-            self._handle_exception(e, "obtaining cloud role credential")
+        except Exception as error:
+            failure = public_error(error, "obtaining cloud role credential", locals().get("headers"),
+                                   locals().get("request"), locals().get("response"))
+        log_failure("obtaining cloud role credential", failure)
+        raise failure
 
     def get_api_key(self, credential_identifier: str) -> Optional[str]:
+        token = None
         try:
             request = eiam_models.ObtainCredentialRequest()
             request.credential_identifier = credential_identifier
             headers = eiam_models.ObtainCredentialHeaders()
-            headers.authorization = (
-                HttpConstants.BEARER + HttpConstants.SPACE + self._credential_provider.get_bearer_token()
-            )
+            token = self._credential_provider.get_bearer_token()
+            headers.authorization = HttpConstants.BEARER + HttpConstants.SPACE + token
             response = self._client.obtain_credential_with_options(
                 self._idaas_instance_id,
                 request,
                 headers,
                 RuntimeOptions(),
             )
-            if response.status_code == PamClientConstants.STATUS_CODE_200:
-                response_body = response.body
-                credential_content = response_body.credential_content
-                if credential_content is not None:
-                    api_key_content = credential_content.api_key_content
-                    if api_key_content is not None:
-                        return api_key_content.api_key
-                    else:
-                        logger.info(
-                            "The credential retrieval operation using the CredentialIdentifier was successful; "
-                            "however, the ApiContent field returned null, suggesting that an incorrect API method "
-                            "may have been invoked."
-                        )
+            if response.status_code != PamClientConstants.STATUS_CODE_200:
+                raise IDaaSUnexpectedException(f"Failed to obtain credential, status code: {response.status_code}")
+            content = response.body.credential_content
+            if content is None:
+                raise CredentialException("InvalidCredentialResponse", "PAM returned an invalid credential response")
+            if content.api_key_content is None:
+                logger.info("PAM returned a credential without an API key")
                 return None
-            raise IDaaSUnexpectedException(f"Failed to obtain credential, status code: {response.status_code}")
-        except TeaException as e:
-            self._handle_tea_exception(e, "obtaining credential")
-        except IDaaSUnexpectedException:
-            raise
-        except Exception as e:
-            self._handle_exception(e, "obtaining credential")
+            return content.api_key_content.api_key
+        except Exception as error:
+            failure = public_error(error, "obtaining credential", locals().get("headers"),
+                                   locals().get("request"), locals().get("response"))
+        log_failure("obtaining credential", failure)
+        raise failure
 
     def fetch_oauth_authentication_token(
         self,
@@ -243,12 +231,11 @@ class IDaaSPamClient:
             raise IDaaSUnexpectedException(
                 f"Failed to fetch OAuth authentication token, status code: {response.status_code}"
             )
-        except TeaException as e:
-            self._handle_tea_exception(e, "fetching OAuth authentication token")
-        except IDaaSUnexpectedException:
-            raise
-        except Exception as e:
-            self._handle_exception(e, "fetching OAuth authentication token")
+        except Exception as error:
+            failure = public_error(error, "fetching OAuth authentication token", locals().get("headers"),
+                                   locals().get("request"), locals().get("response"))
+        log_failure("fetching OAuth authentication token", failure)
+        raise failure
 
     def _build_oauth_authentication_token_response(self, response_body) -> OAuthAuthenticationTokenResponse:
         result = OAuthAuthenticationTokenResponse(
@@ -292,9 +279,8 @@ class IDaaSPamClient:
     ) -> Optional[OAuthAuthenticationTokenResponse]:
         """Fetch an OAuth authentication token, covering both 2LO and 3LO flows.
 
-        The authorization_flow argument (PamClientConstants.OAUTH_AUTHORIZATION_FLOW_M2M or
-        OAUTH_AUTHORIZATION_FLOW_USER_FEDERATION) is used for SDK-side validation only and is
-        NOT sent to the server; the server determines the actual flow by CredentialProvider config.
+        Use ``authorization_flow`` to declare the expected flow for SDK validation.
+        PAM selects the flow from the credential provider configuration.
         """
         if authorization_flow not in (
             PamClientConstants.OAUTH_AUTHORIZATION_FLOW_M2M,
@@ -343,14 +329,11 @@ class IDaaSPamClient:
             raise IDaaSUnexpectedException(
                 f"Failed to fetch OAuth authentication token, status code: {response.status_code}"
             )
-        except ClientException:
-            raise
-        except TeaException as e:
-            self._handle_tea_exception(e, "fetching OAuth authentication token v2")
-        except IDaaSUnexpectedException:
-            raise
-        except Exception as e:
-            self._handle_exception(e, "fetching OAuth authentication token v2")
+        except Exception as error:
+            failure = public_error(error, "fetching OAuth authentication token v2", locals().get("headers"),
+                                   locals().get("request"), locals().get("response"))
+        log_failure("fetching OAuth authentication token v2", failure)
+        raise failure
 
     def _build_oauth_authorization_session_response(self, response_body) -> OAuthAuthorizationSessionResponse:
         return OAuthAuthorizationSessionResponse(
@@ -367,7 +350,7 @@ class IDaaSPamClient:
             expiration_time=response_body.expiration_time,
             authentication_token_id=response_body.authentication_token_id,
             error_code=response_body.error_code,
-            error_description=response_body.error_description,
+            error_description=safe_message(response_body.error_description),
         )
 
     def get_oauth_authorization_session(
@@ -392,18 +375,19 @@ class IDaaSPamClient:
                 response_body = response.body
                 if response_body is not None:
                     result = self._build_oauth_authorization_session_response(response_body)
+                    trace_id = request_id({}, getattr(response, "headers", None))
+                    result.request_id = trace_id
                     logger.info(f"Queried OAuth authorization session, session_status={result.session_status}")
                     return result
                 return None
             raise IDaaSUnexpectedException(
                 f"Failed to get OAuth authorization session, status code: {response.status_code}"
             )
-        except TeaException as e:
-            self._handle_tea_exception(e, "getting OAuth authorization session")
-        except IDaaSUnexpectedException:
-            raise
-        except Exception as e:
-            self._handle_exception(e, "getting OAuth authorization session")
+        except Exception as error:
+            failure = public_error(error, "getting OAuth authorization session", locals().get("headers"),
+                                   locals().get("request"), locals().get("response"))
+        log_failure("getting OAuth authorization session", failure)
+        raise failure
 
     def poll_oauth_authentication_token(
         self,
@@ -417,8 +401,9 @@ class IDaaSPamClient:
         """End-to-end 3LO helper: initiate authorization, notify the authorization URL via a
         callback, poll until completion, then fetch and return the token.
 
-        This method blocks the calling thread while polling. On success the returned response
-        always contains oauth_access_token_content and never oauth_authorization_session.
+        Polling checks its 180-second budget before each wait. In-flight
+        requests use their own HTTP timeouts. A returned token response
+        contains ``oauth_access_token_content``.
         """
         result = self.fetch_oauth_authentication_token_v2(
             credential_provider_identifier,
@@ -471,6 +456,7 @@ class IDaaSPamClient:
                     session_response.error_description
                     if session_response.error_description is not None
                     else "OAuth authorization failed",
+                    request_id=session_response.request_id,
                 )
             if status == PamClientConstants.SESSION_STATUS_EXPIRED:
                 raise ClientException(
@@ -536,12 +522,11 @@ class IDaaSPamClient:
             raise IDaaSUnexpectedException(
                 f"Failed to generate JWT authentication token, status code: {response.status_code}"
             )
-        except TeaException as e:
-            self._handle_tea_exception(e, "generating JWT authentication token")
-        except IDaaSUnexpectedException:
-            raise
-        except Exception as e:
-            self._handle_exception(e, "generating JWT authentication token")
+        except Exception as error:
+            failure = public_error(error, "generating JWT authentication token", locals().get("headers"),
+                                   locals().get("request"), locals().get("response"))
+        log_failure("generating JWT authentication token", failure)
+        raise failure
 
     def obtain_jwt_authentication_token(
         self,
@@ -589,12 +574,11 @@ class IDaaSPamClient:
             raise IDaaSUnexpectedException(
                 f"Failed to obtain JWT authentication token, status code: {response.status_code}"
             )
-        except TeaException as e:
-            self._handle_tea_exception(e, "obtaining JWT authentication token")
-        except IDaaSUnexpectedException:
-            raise
-        except Exception as e:
-            self._handle_exception(e, "obtaining JWT authentication token")
+        except Exception as error:
+            failure = public_error(error, "obtaining JWT authentication token", locals().get("headers"),
+                                   locals().get("request"), locals().get("response"))
+        log_failure("obtaining JWT authentication token", failure)
+        raise failure
 
     def obtain_jwt_authentication_token_by_derived_short_token(
         self,
@@ -627,12 +611,13 @@ class IDaaSPamClient:
             raise IDaaSUnexpectedException(
                 f"Failed to obtain JWT authentication token by derived short token, status code: {response.status_code}"
             )
-        except TeaException as e:
-            self._handle_tea_exception(e, "obtaining JWT authentication token by derived short token")
-        except IDaaSUnexpectedException:
-            raise
-        except Exception as e:
-            self._handle_exception(e, "obtaining JWT authentication token by derived short token")
+        except Exception as error:
+            failure = public_error(
+                error, "obtaining JWT authentication token by derived short token",
+                locals().get("headers"), locals().get("request"), locals().get("response"),
+            )
+        log_failure("obtaining JWT authentication token by derived short token", failure)
+        raise failure
 
     def list_authentication_tokens(
         self,
@@ -687,12 +672,11 @@ class IDaaSPamClient:
                     next_token=response_body.next_token,
                 )
             raise IDaaSUnexpectedException(f"Failed to list authentication tokens, status code: {response.status_code}")
-        except TeaException as e:
-            self._handle_tea_exception(e, "listing authentication tokens")
-        except IDaaSUnexpectedException:
-            raise
-        except Exception as e:
-            self._handle_exception(e, "listing authentication tokens")
+        except Exception as error:
+            failure = public_error(error, "listing authentication tokens", locals().get("headers"),
+                                   locals().get("request"), locals().get("response"))
+        log_failure("listing authentication tokens", failure)
+        raise failure
 
     def reinstate_authentication_token(self, token: str, token_type_hint: str = None) -> None:
         try:
@@ -714,12 +698,11 @@ class IDaaSPamClient:
             raise IDaaSUnexpectedException(
                 f"Failed to reinstate authentication token, status code: {response.status_code}"
             )
-        except TeaException as e:
-            self._handle_tea_exception(e, "reinstating authentication token")
-        except IDaaSUnexpectedException:
-            raise
-        except Exception as e:
-            self._handle_exception(e, "reinstating authentication token")
+        except Exception as error:
+            failure = public_error(error, "reinstating authentication token", locals().get("headers"),
+                                   locals().get("request"), locals().get("response"))
+        log_failure("reinstating authentication token", failure)
+        raise failure
 
     def reinstate_authentication_token_by_consumer(
         self,
@@ -745,12 +728,11 @@ class IDaaSPamClient:
             raise IDaaSUnexpectedException(
                 f"Failed to reinstate authentication token by consumer, status code: {response.status_code}"
             )
-        except TeaException as e:
-            self._handle_tea_exception(e, "reinstating authentication token by consumer")
-        except IDaaSUnexpectedException:
-            raise
-        except Exception as e:
-            self._handle_exception(e, "reinstating authentication token by consumer")
+        except Exception as error:
+            failure = public_error(error, "reinstating authentication token by consumer", locals().get("headers"),
+                                   locals().get("request"), locals().get("response"))
+        log_failure("reinstating authentication token by consumer", failure)
+        raise failure
 
     def revoke_authentication_token(self, token: str, token_type_hint: str = None) -> None:
         try:
@@ -772,12 +754,11 @@ class IDaaSPamClient:
             raise IDaaSUnexpectedException(
                 f"Failed to revoke authentication token, status code: {response.status_code}"
             )
-        except TeaException as e:
-            self._handle_tea_exception(e, "revoking authentication token")
-        except IDaaSUnexpectedException:
-            raise
-        except Exception as e:
-            self._handle_exception(e, "revoking authentication token")
+        except Exception as error:
+            failure = public_error(error, "revoking authentication token", locals().get("headers"),
+                                   locals().get("request"), locals().get("response"))
+        log_failure("revoking authentication token", failure)
+        raise failure
 
     def revoke_authentication_token_by_consumer(
         self,
@@ -803,12 +784,11 @@ class IDaaSPamClient:
             raise IDaaSUnexpectedException(
                 f"Failed to revoke authentication token by consumer, status code: {response.status_code}"
             )
-        except TeaException as e:
-            self._handle_tea_exception(e, "revoking authentication token by consumer")
-        except IDaaSUnexpectedException:
-            raise
-        except Exception as e:
-            self._handle_exception(e, "revoking authentication token by consumer")
+        except Exception as error:
+            failure = public_error(error, "revoking authentication token by consumer", locals().get("headers"),
+                                   locals().get("request"), locals().get("response"))
+        log_failure("revoking authentication token by consumer", failure)
+        raise failure
 
     def validate_authentication_token(self, token: str, token_type_hint: str = None) -> Optional[bool]:
         try:
@@ -829,12 +809,11 @@ class IDaaSPamClient:
             raise IDaaSUnexpectedException(
                 f"Failed to validate authentication token, status code: {response.status_code}"
             )
-        except TeaException as e:
-            self._handle_tea_exception(e, "validating authentication token")
-        except IDaaSUnexpectedException:
-            raise
-        except Exception as e:
-            self._handle_exception(e, "validating authentication token")
+        except Exception as error:
+            failure = public_error(error, "validating authentication token", locals().get("headers"),
+                                   locals().get("request"), locals().get("response"))
+        log_failure("validating authentication token", failure)
+        raise failure
 
     @staticmethod
     def builder():

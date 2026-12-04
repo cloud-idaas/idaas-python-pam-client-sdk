@@ -20,7 +20,7 @@ IDaaS (Identity as a Service) PAM (Privileged Access Management) 客户端 Pytho
 
 - Python >= 3.9
 - 依赖项：
-  - cloud-idaas-core >= 0.0.4b0
+  - cloud-idaas-core >= 0.0.7b0
   - alibabacloud-eiam-developerapi20220225 >= 1.8.0
 
 ## 安装
@@ -31,6 +31,8 @@ pip install cloud-idaas-pam-client
 
 [最新版本](https://pypi.org/project/cloud-idaas-pam-client/)
 
+记录 PAM 异常日志时，请保留 `error_code`、`request_id` 和 `status_code`。SDK 会对 `error_message` 中的凭据值脱敏。底层传回请求 ID 时，SDK 会保留该字段。
+
 ## 快速开始
 
 > **重要**：在使用本 SDK 之前，您需要完成 cloud-idaas-core-sdk 的初始化配置。
@@ -38,7 +40,7 @@ pip install cloud-idaas-pam-client
 
 ### 1. 配置文件
 
-在 `~/.cloud_idaas/client_config.json` 创建配置文件：
+在 `~/.cloud_idaas/client-config.json` 创建配置文件：
 
 ```json
 {
@@ -46,8 +48,8 @@ pip install cloud-idaas-pam-client
     "clientId": "your-client-id",
     "issuer": "your-idaas-issuer-url",
     "tokenEndpoint": "your-idaas-token-endpoint",
-    "scope": "your-requested-scope",
-    "developerApiEndpoint": "your-developer-api-endpoint",
+    "scope": "your-audience|your-permission",
+    "developerApiEndpoint": "https://your-pam-endpoint.example.com",
     "authnConfiguration": {
         "identityType": "CLIENT",
         "authnMethod": "CLIENT_SECRET_POST",
@@ -55,6 +57,8 @@ pip install cloud-idaas-pam-client
     }
 }
 ```
+
+请将 `scope` 替换为已授权的目标受众和权限。PAM 端点支持主机名或 HTTPS URL。
 
 ### 2. 环境变量
 
@@ -78,7 +82,7 @@ pam_client = IDaaSPamClient()
 
 # 获取 API 密钥
 api_key = pam_client.get_api_key("your-credential-identifier")
-print(f"API Key: {api_key}")
+print(f"已获取 API Key {bool(api_key)}")
 ```
 
 ## API 参考
@@ -97,7 +101,15 @@ print(f"API Key: {api_key}")
 
 | **参数** | **类型** | **始终返回** | **说明** |
 | --- | --- | --- | --- |
-| api_key | str | 是 | API 密钥的内容。<br>* 注意：包含敏感信息。 |
+| api_key | Optional[str] | 是 | API 密钥。PAM 明确返回空值或返回 OAuth Client 凭据时，此方法返回 `None`。API 密钥包含敏感信息。 |
+
+无效响应会抛出 `CredentialException`。
+
+### obtain_cloud_account_role_access_credential
+
+使用 `obtain_cloud_account_role_access_credential(role_external_id, duration_seconds=None)` 获取 PAM 云账号角色的 STS 临时凭据。传入 PAM 中登记的角色外部 ID。可选的 `duration_seconds` 范围为 900–43200 秒，省略时由 PAM 决定有效期。
+
+返回的 `cloud_account_role_access_credential` 包含对应云厂商的 STS 字段。参数无效时抛出 `ValueError`，处理 PAM 错误时可记录可用的 `error_code`、`request_id` 和 `status_code`。参见 [STS 示例](samples/obtain_sts.py)。
 
 ### fetch_oauth_authentication_token
 
@@ -128,7 +140,7 @@ print(f"API Key: {api_key}")
 | **参数** | **类型** | **必填** | **说明** |
 | --- | --- | --- | --- |
 | credential_provider_identifier | str | 是 | 凭证提供商的业务标识符。 |
-| authorization_flow | str | 是 | OAuth 授权流程类型。<br>* 取值：`PamClientConstants.OAUTH_AUTHORIZATION_FLOW_M2M`（`m2m`，即 2LO / client_credentials）、`PamClientConstants.OAUTH_AUTHORIZATION_FLOW_USER_FEDERATION`（`user_federation`，即 3LO / authorization_code）。 |
+| authorization_flow | str | 是 | 调用方预期的 OAuth 授权流程。SDK 用其校验，实际流程由 PAM 凭证提供商配置决定。<br>* 取值：`PamClientConstants.OAUTH_AUTHORIZATION_FLOW_M2M`（`m2m`，即 2LO / client_credentials）、`PamClientConstants.OAUTH_AUTHORIZATION_FLOW_USER_FEDERATION`（`user_federation`，即 3LO / authorization_code）。 |
 | scope | str | 否 | OAuth 协议中的 scope，多个以空格分隔。 |
 | force_authentication | bool | 否 | 是否强制重新授权，忽略已有有效令牌。默认 `false`。 |
 | custom_parameters | Dict[str, str] | 否 | 自定义参数键值对，会附加到 OAuth 授权 URL 的 query 参数中。<br>* 例如 Google 的 `access_type=offline`、`prompt=consent`。 |
@@ -190,7 +202,7 @@ print(f"API Key: {api_key}")
 
 用途：3LO 端到端方法，内部自动完成「发起授权 → 回调通知授权 URL → 轮询等待 → 获取令牌」全流程，适合 Agent / CLI 等无复杂 UI 交互的场景。
 > **注意**：该接口要求 Bearer Token 为用户身份（user-auth）的 Access Token。       
->**阻塞特性**：该方法为同步阻塞方法，轮询期间会阻塞当前线程（最长 180 秒）。如需非阻塞行为，请改用原子方法自行编排，或在独立线程中调用。
+> **阻塞行为**。该方法同步调用。SDK 启动轮询后，在每轮等待前检查 180 秒预算。已发出的请求仍受各自的 HTTP 超时控制，方法总耗时可能超过 180 秒。需要自行控制等待时，可使用原子接口。
 
 请求参数：
 
@@ -201,7 +213,7 @@ print(f"API Key: {api_key}")
 | scope | str | 否 | OAuth 协议中的 scope，多个以空格分隔。 |
 | force_authentication | bool | 否 | 是否强制重新授权，忽略已有有效令牌。默认 `false`。 |
 | custom_parameters | Dict[str, str] | 否 | 自定义参数键值对，会附加到 OAuth 授权 URL 的 query 参数中。 |
-| max_polling_retries | int | 否 | 最大轮询次数，默认 60。<br>* 轮询间隔固定为 3 秒（不可配置）。<br>* 内部存在 180 秒硬性超时上限：即使 `轮询间隔 × 最大次数` 超过 180 秒，也会在 180 秒后停止并抛出超时异常。 |
+| max_polling_retries | int | 否 | 轮询次数上限，默认 60。每轮等待 3 秒，预算或次数用尽时抛出 `polling_timeout`。 |
 
 响应：`OAuthAuthenticationTokenResponse`（结构同 `fetch_oauth_authentication_token_v2`）
 
@@ -290,7 +302,7 @@ print(f"API Key: {api_key}")
 | **参数** | **类型** | **必填** | **说明** |
 | --- | --- | --- | --- |
 | consumer_id | str | 是 | 认证令牌的消费者 ID。 |
-| credential_provider_id | str | 是 | 凭证提供商标识符。 |
+| credential_provider_identifier | str | 是 | 凭证提供商的业务标识符。 |
 | next_token | str | 否 | 下一页起始位置索引的分页令牌。 |
 | max_results | int | 否 | 本次查询返回的最大记录数。 |
 | revoked | bool | 否 | 认证令牌是否已被吊销。 |
@@ -358,7 +370,7 @@ print(f"API Key: {api_key}")
 | **参数** | **类型** | **必填** | **说明** |
 | --- | --- | --- | --- |
 | consumer_id | str | 是 | 认证令牌的消费者 ID。 |
-| credential_provider_id | str | 是 | 凭证提供商标识符。 |
+| credential_provider_identifier | str | 是 | 凭证提供商标识符。 |
 
 响应：
 无
@@ -386,7 +398,7 @@ print(f"API Key: {api_key}")
 | **参数** | **类型** | **必填** | **说明** |
 | --- | --- | --- | --- |
 | consumer_id | str | 是 | 认证令牌的消费者 ID。 |
-| credential_provider_id | str | 是 | 凭证提供商标识符。 |
+| credential_provider_identifier | str | 是 | 凭证提供商标识符。 |
 
 响应：
 无
@@ -410,7 +422,7 @@ pam_client = IDaaSPamClient()
 # 获取 API 密钥
 api_key = pam_client.get_api_key("your-credential-identifier")
 
-print(f"API Key: {api_key}")
+print(f"已获取 API Key {bool(api_key)}")
 ```
 
 ### 获取 API 密钥（基于令牌交换）
@@ -460,7 +472,7 @@ pam_client: IDaaSPamClient = (
 # 获取 API 密钥
 api_key: str = pam_client.get_api_key("your-credential-identifier")
 
-print(f"API Key: {api_key}")
+print(f"已获取 API Key {bool(api_key)}")
 ```
 
 ### 获取 OAuth 认证令牌
@@ -487,7 +499,9 @@ token = pam_client.fetch_oauth_authentication_token("your-credential-identifier"
 print(f"OAuth Token: {token}")
 ```
 
-### 获取 OAuth 认证令牌（2LO，推荐）
+### 获取 OAuth 认证令牌（2LO，旧版兼容）
+
+2LO 和 3LO 接口供存量调用方兼容使用，当前 beta 支持范围已移除这两种流程。
 
 使用 `fetch_oauth_authentication_token_v2` 并显式指定 `m2m` 流程。
 
@@ -508,12 +522,12 @@ response = pam_client.fetch_oauth_authentication_token_v2(
 )
 
 if response and response.has_oauth_access_token_content():
-    print(f"Access Token: {response.oauth_access_token_content.access_token_value}")
+    print(f"已获取访问令牌 {bool(response.oauth_access_token_content.access_token_value)}")
     print(f"Token Type: {response.oauth_access_token_content.token_type}")
     print(f"Scope: {response.oauth_access_token_content.scope}")
 ```
 
-### OAuth 3LO 授权（端到端模式，推荐）
+### OAuth 3LO 授权（端到端模式，旧版兼容）
 
 `poll_oauth_authentication_token` 封装了完整的 3LO 流程：发起授权 → 通过回调通知授权 URL → 轮询等待用户授权 → 获取令牌。适合 Agent / CLI 场景。
 
@@ -568,7 +582,7 @@ response = pam_client.poll_oauth_authentication_token(
 # )
 
 if response and response.has_oauth_access_token_content():
-    print(f"Access Token: {response.oauth_access_token_content.access_token_value}")
+    print(f"已获取访问令牌 {bool(response.oauth_access_token_content.access_token_value)}")
 ```
 
 ### OAuth 3LO 授权（原子模式）
@@ -612,17 +626,22 @@ response = pam_client.fetch_oauth_authentication_token_v2(
     authorization_flow=PamClientConstants.OAUTH_AUTHORIZATION_FLOW_USER_FEDERATION,
 )
 
+if response is None:
+    raise RuntimeError("PAM 未返回授权结果")
+
 if response.has_oauth_access_token_content():
     # 2. 令牌已可用，直接使用
-    print(f"Access Token: {response.oauth_access_token_content.access_token_value}")
+    print(f"已获取访问令牌 {bool(response.oauth_access_token_content.access_token_value)}")
 else:
     # 3. 需要用户授权：展示授权 URL 并轮询会话状态
     session = response.oauth_authorization_session
+    if session is None or not session.session_uri:
+        raise RuntimeError("PAM 未返回可查询的授权会话")
     print(f"请在浏览器中打开以下 URL 完成授权：\n{session.authorization_url}")
 
-    while True:
+    for _ in range(PamClientConstants.DEFAULT_MAX_POLLING_RETRIES):
         session_response = pam_client.get_oauth_authorization_session(session.session_uri)
-        status = session_response.session_status
+        status = session_response.session_status if session_response else None
         print(f"授权会话状态: {status}")
         if status == PamClientConstants.SESSION_STATUS_COMPLETED:
             break
@@ -632,13 +651,17 @@ else:
         ):
             raise RuntimeError(f"授权未完成: {status}")
         time.sleep(PamClientConstants.DEFAULT_POLLING_INTERVAL_SECONDS)
+    else:
+        raise TimeoutError("已达到授权会话轮询次数上限")
 
     # 4. 授权完成，再次获取令牌
     final = pam_client.fetch_oauth_authentication_token_v2(
         credential_provider_identifier=credential_provider_identifier,
         authorization_flow=PamClientConstants.OAUTH_AUTHORIZATION_FLOW_USER_FEDERATION,
     )
-    print(f"Access Token: {final.oauth_access_token_content.access_token_value}")
+    if final is None or not final.has_oauth_access_token_content():
+        raise RuntimeError("授权完成后 PAM 未返回访问令牌")
+    print(f"已获取访问令牌 {bool(final.oauth_access_token_content.access_token_value)}")
 ```
 
 ### 生成 JWT 认证令牌
@@ -677,8 +700,7 @@ jwt_token_response: JwtTokenResponse = pam_client.generate_jwt_authentication_to
 print(f"Authentication Token Id: {jwt_token_response.authentication_token_id}")
 print(f"Consumer Type: {jwt_token_response.consumer_type}")
 print(f"Consumer ID: {jwt_token_response.consumer_id}")
-print(f"JWT Token: {jwt_token_response.jwt_content.jwt_value}")
-print(f"Derived Short Token: {jwt_token_response.jwt_content.derived_short_token}")
+print(f"已获取 JWT {bool(jwt_token_response.jwt_content.jwt_value)}")
 ```
 
 ### 获取 JWT 认证令牌
@@ -699,8 +721,7 @@ jwt_content = pam_client.obtain_jwt_authentication_token(
     "your-authentication-token-id"
 )
 
-print(f"JWT: {jwt_content.jwt_value}")
-print(f"Derived Short Token: {jwt_content.derived_short_token}")
+print(f"已获取 JWT {bool(jwt_content.jwt_value)}")
 ```
 
 ### 通过派生短令牌获取 JWT 认证令牌
@@ -720,8 +741,7 @@ jwt_content = pam_client.obtain_jwt_authentication_token_by_derived_short_token(
     "your-derived-short-token"
 )
 
-print(f"JWT: {jwt_content.jwt_value}")
-print(f"Derived Short Token: {jwt_content.derived_short_token}")
+print(f"已获取 JWT {bool(jwt_content.jwt_value)}")
 ```
 
 ### 列举认证令牌
@@ -876,6 +896,10 @@ pam_client.reinstate_authentication_token_by_consumer(
 
 - **邮箱**：cloudidaas@list.alibaba-inc.com
 - **问题反馈**：如有问题或建议请提交 Issue
+
+## 维护者
+
+GitHub 和 PyPI 的发布步骤见[发布说明](RELEASING.md)。
 
 ## 许可证
 
