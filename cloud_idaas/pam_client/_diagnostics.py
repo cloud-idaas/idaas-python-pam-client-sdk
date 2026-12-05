@@ -32,16 +32,29 @@ def safe_message(value, secrets=()):
 def _identifier(value, secrets):
     value = str(value) if isinstance(value, str) or type(value) is int else value
     safe = safe_message(value, secrets)
-    return value if safe == value and isinstance(value, str) and 0 < len(value) <= 256 and value != "None" else None
+    return (
+        value
+        if safe == value
+        and isinstance(value, str)
+        and 0 < len(value) <= 256
+        and value != "None"
+        and not value.startswith(("[", "{"))
+        else None
+    )
 
 
 def _request_id(data, headers, secrets=()):
     values = {key.lower(): value for key, value in headers.items()} if isinstance(headers, Mapping) else {}
     for value in (
-        data.get("request_id"), data.get("requestId"), data.get("RequestId"), data.get("requestid"),
+        data.get("request_id"),
+        data.get("requestId"),
+        data.get("RequestId"),
+        data.get("requestid"),
         data.get("RequestID"),
-        values.get("x-acs-request-id"), values.get("x-acs-requestid"),
-        values.get("x-request-id"), values.get("request-id"),
+        values.get("x-acs-request-id"),
+        values.get("x-acs-requestid"),
+        values.get("x-request-id"),
+        values.get("request-id"),
     ):
         if result := _identifier(value, secrets):
             return result
@@ -62,7 +75,8 @@ def public_error(error, operation, headers=None, request=None, response=None):
     authorization = getattr(headers, "authorization", None)
     token = authorization.partition(" ")[2] if isinstance(authorization, str) else None
     secrets = tuple(
-        value for value in (token, getattr(request, "token", None), getattr(request, "derived_short_token", None))
+        value
+        for value in (token, getattr(request, "token", None), getattr(request, "derived_short_token", None))
         if isinstance(value, str) and value
     )
     payload = getattr(error, "data", None)
@@ -71,22 +85,41 @@ def public_error(error, operation, headers=None, request=None, response=None):
     if not data and callable(getattr(response_body, "to_map", None)):
         mapped_body = response_body.to_map()
         data = mapped_body if isinstance(mapped_body, Mapping) else {}
-    status = next((value for value in (
-        getattr(error, "status_code", None), getattr(error, "statusCode", None), data.get("statusCode"),
-        getattr(response, "status_code", None),
-    ) if type(value) is int and 100 <= value <= 599), None)
+    status = next(
+        (
+            value
+            for value in (
+                getattr(error, "status_code", None),
+                getattr(error, "statusCode", None),
+                data.get("statusCode"),
+                getattr(response, "status_code", None),
+            )
+            if type(value) is int and 100 <= value <= 599
+        ),
+        None,
+    )
     code = _identifier(
-        data.get("error") or data.get("Code") or data.get("code") or data.get("errorCode")
-        or getattr(error, "error_code", None) or getattr(error, "code", None)
-        or getattr(original, "error_code", None), secrets,
+        data.get("error")
+        or data.get("Code")
+        or data.get("code")
+        or data.get("errorCode")
+        or getattr(error, "error_code", None)
+        or getattr(error, "code", None)
+        or getattr(original, "error_code", None),
+        secrets,
     )
     trace_id = _request_id(data, getattr(error, "headers", None), secrets) or _identifier(
-        getattr(error, "request_id", None), secrets,
+        getattr(error, "request_id", None),
+        secrets,
     )
     trace_id = trace_id or _request_id(data, getattr(response, "headers", None), secrets)
     message = safe_message(
-        data.get("error_description") or data.get("Message") or data.get("message") or data.get("errorDescription")
-        or getattr(error, "error_message", None) or getattr(error, "message", None)
+        data.get("error_description")
+        or data.get("Message")
+        or data.get("message")
+        or data.get("errorDescription")
+        or getattr(error, "error_message", None)
+        or getattr(error, "message", None)
         or (error.args[0] if type(error) in (Exception, ValueError, RuntimeError) and error.args else None),
         secrets,
     )
@@ -109,5 +142,10 @@ def public_error(error, operation, headers=None, request=None, response=None):
 
 
 def log_failure(operation, failure):
-    logger.error("PAM error while %s (HTTP %s, code %s, request ID %s)", operation,
-                 getattr(failure, "status_code", None), failure.error_code, failure.request_id)
+    logger.error(
+        "PAM error while %s (HTTP %s, code %s, request ID %s)",
+        operation,
+        getattr(failure, "status_code", None),
+        failure.error_code,
+        failure.request_id,
+    )

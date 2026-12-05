@@ -1,4 +1,6 @@
 import logging
+import re
+import threading
 import time
 import warnings
 from typing import Callable, Optional
@@ -6,18 +8,22 @@ from urllib.parse import urlsplit
 
 from alibabacloud_eiam_developerapi20220225 import models as eiam_models
 from darabonba.runtime import RuntimeOptions
+from Tea.exceptions import TeaException
 
 from cloud_idaas.core import (
     ClientException,
+    CloudCredentialUtil,
     ConfigException,
     CredentialException,
     HttpConstants,
     IDaaSCredentialProvider,
     IDaaSCredentialProviderFactory,
     IDaaSUnexpectedException,
+    ServerException,
 )
 
 from ._diagnostics import log_failure, public_error, request_id, safe_message
+from ._tea_response import _OBTAIN_STS_ACTION, _MissingStsResponse
 from .domain.authentication_token import AuthenticationToken
 from .domain.jwt_content import JwtContent
 from .domain.jwt_token_response import JwtTokenResponse
@@ -65,7 +71,11 @@ class IDaaSPamClient:
 
             config = Config()
             config.endpoint = self._developer_api_endpoint
+            self._sts_local = threading.local()
             self._client = DeveloperApiClient(config)
+            self._client.do_roarequest = self._validated_roa_request(
+                self._client.do_roarequest, self._capture_sts_response
+            )
         except Exception as error:
             cause = public_error(error, "creating the PAM client")
             failure = ConfigException(cause.error_code, cause.error_message)
@@ -73,6 +83,114 @@ class IDaaSPamClient:
         else:
             return
         raise failure
+
+    @staticmethod
+    def _validated_roa_request(request, sts_sink=None):
+        """Validate raw credentials before the generated model loses field presence."""
+
+        def call(action, *args, **kwargs):
+            response = request(action, *args, **kwargs)
+            if action == "ObtainCredential" and response.get("statusCode") == 200:
+                from ._developer_api_client import DeveloperApiClient
+
+                DeveloperApiClient._validate_credential_body(response.get("body"))
+            if action == _OBTAIN_STS_ACTION and response.get("statusCode") == 200:
+                body = response.get("body")
+                value = body.get("cloudAccountRoleAccessCredential") if isinstance(body, dict) else None
+                if body is None or (isinstance(body, dict) and (value is None or value == {})):
+                    headers = response.get("headers")
+                    raise _MissingStsResponse(
+                        response["statusCode"], headers, request_id(body, headers)
+                    )
+                CloudCredentialUtil.validate_response(value)
+                if sts_sink is not None:
+                    sts_sink(value)
+            return response
+
+        return call
+
+    def _capture_sts_response(self, value):
+        self._sts_local.value = value
+
+    def _handle_tea_exception(self, e: TeaException, operation: str):
+        data = e.data if isinstance(getattr(e, "data", None), dict) else {}
+        status = 0
+        for candidate in (
+            getattr(e, "status_code", None),
+            getattr(e, "statusCode", None),
+            data.get("statusCode"),
+            getattr(e, "code", None),
+        ):
+            if type(candidate) is int and 100 <= candidate <= 599:
+                status = candidate
+                break
+            if isinstance(candidate, str) and re.fullmatch(r"[1-5][0-9]{2}", candidate):
+                status = int(candidate)
+                break
+        error_code = data.get("error") or data.get("Code")
+        if not isinstance(error_code, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,127}", error_code):
+            error_code = str(status)
+        request_id = data.get("request_id") or data.get("RequestId")
+        request_id_pattern = (
+            r"(?:[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}"
+            r"|[A-Fa-f0-9]{32}|req[_-][A-Za-z0-9_-]{1,124})"
+        )
+        if not isinstance(request_id, str) or not re.fullmatch(request_id_pattern, request_id):
+            request_id = None
+        description = "PAM request failed"
+        if 400 <= status < 500:
+            raise ClientException(error_code, description, request_id) from None
+        if 500 <= status < 600:
+            raise ServerException(error_code, description, request_id) from None
+        logger.error("PAM request failed while %s", operation)
+        raise IDaaSUnexpectedException("PAM request failed") from None
+
+    def _handle_exception(self, e: Exception, operation: str):
+        logger.error("PAM request failed while %s", operation)
+        raise IDaaSUnexpectedException("PAM request failed") from None
+
+    def _require_bearer_token(self) -> str:
+        token = self._credential_provider.get_bearer_token()
+        if not isinstance(token, str) or not token.strip():
+            raise IDaaSUnexpectedException("Credential provider did not return a bearer token")
+        return token.strip()
+
+    def obtain_access_credential(self, role_external_id: str, duration_seconds: Optional[int] = None):
+        """Obtain the cloud STS response as a field-preserving dictionary."""
+        if not isinstance(role_external_id, str) or not role_external_id.strip():
+            raise ConfigException("Cloud role external ID cannot be empty")
+        request = eiam_models.ObtainCloudAccountRoleAccessCredentialRequest(
+            cloud_account_role_external_id=role_external_id, duration_seconds=duration_seconds
+        )
+        headers = None
+        response = None
+        try:
+            self._sts_local.value = None
+            bearer_token = self._require_bearer_token()
+            headers = eiam_models.ObtainCloudAccountRoleAccessCredentialHeaders(
+                authorization=f"{HttpConstants.BEARER} {bearer_token}"
+            )
+            response = self._client.obtain_cloud_account_role_access_credential_with_options(
+                self._idaas_instance_id, request, headers, RuntimeOptions()
+            )
+            if response.status_code != PamClientConstants.STATUS_CODE_200:
+                raise IDaaSUnexpectedException("Failed to obtain cloud account role credential")
+            if (
+                response.body is None
+                or response.body.cloud_account_role_access_credential is None
+                or self._sts_local.value is None
+            ):
+                raise CredentialException(error_message="Missing cloud account role credential")
+            return self._sts_local.value
+        except Exception as error:
+            failure = public_error(error, "obtaining cloud account role credential", headers, request, response)
+        finally:
+            self._sts_local.value = None
+            headers = None
+            response = None
+        failure.__cause__ = None
+        failure.__context__ = None
+        raise failure.with_traceback(None) from None
 
     @staticmethod
     def _identity_key(config):
@@ -100,7 +218,9 @@ class IDaaSPamClient:
         return url.netloc
 
     def obtain_cloud_account_role_access_credential(
-        self, role_external_id: str, duration_seconds: Optional[int] = None,
+        self,
+        role_external_id: str,
+        duration_seconds: Optional[int] = None,
     ) -> eiam_models.ObtainCloudAccountRoleAccessCredentialResponseBody:
         """Obtain STS credentials for a PAM cloud account role.
 
@@ -121,11 +241,10 @@ class IDaaSPamClient:
         ):
             raise ValueError("duration_seconds must be an integer between 900 and 43200")
         try:
-            bearer_token = (self._credential_provider.get_bearer_token() or "").strip()
-            if not bearer_token:
-                raise IDaaSUnexpectedException("Credential provider did not return a bearer token")
+            bearer_token = self._require_bearer_token()
             request = eiam_models.ObtainCloudAccountRoleAccessCredentialRequest(
-                cloud_account_role_external_id=role_external_id.strip(), duration_seconds=duration_seconds,
+                cloud_account_role_external_id=role_external_id.strip(),
+                duration_seconds=duration_seconds,
             )
             headers = eiam_models.ObtainCloudAccountRoleAccessCredentialHeaders(
                 authorization=f"{HttpConstants.BEARER} {bearer_token}"
@@ -151,8 +270,17 @@ class IDaaSPamClient:
                     return response.body
             raise IDaaSUnexpectedException("Cloud role credential response is missing a complete STS token")
         except Exception as error:
-            failure = public_error(error, "obtaining cloud role credential", locals().get("headers"),
-                                   locals().get("request"), locals().get("response"))
+            failure = public_error(
+                error,
+                "obtaining cloud role credential",
+                locals().get("headers"),
+                locals().get("request"),
+                locals().get("response"),
+            )
+            if isinstance(error, _MissingStsResponse):
+                unexpected = IDaaSUnexpectedException("Invalid cloud role credential response", failure.error_code)
+                unexpected.request_id, unexpected.status_code = failure.request_id, failure.status_code
+                failure = unexpected
         log_failure("obtaining cloud role credential", failure)
         raise failure
 
@@ -180,8 +308,13 @@ class IDaaSPamClient:
                 return None
             return content.api_key_content.api_key
         except Exception as error:
-            failure = public_error(error, "obtaining credential", locals().get("headers"),
-                                   locals().get("request"), locals().get("response"))
+            failure = public_error(
+                error,
+                "obtaining credential",
+                locals().get("headers"),
+                locals().get("request"),
+                locals().get("response"),
+            )
         log_failure("obtaining credential", failure)
         raise failure
 
@@ -232,8 +365,13 @@ class IDaaSPamClient:
                 f"Failed to fetch OAuth authentication token, status code: {response.status_code}"
             )
         except Exception as error:
-            failure = public_error(error, "fetching OAuth authentication token", locals().get("headers"),
-                                   locals().get("request"), locals().get("response"))
+            failure = public_error(
+                error,
+                "fetching OAuth authentication token",
+                locals().get("headers"),
+                locals().get("request"),
+                locals().get("response"),
+            )
         log_failure("fetching OAuth authentication token", failure)
         raise failure
 
@@ -330,8 +468,13 @@ class IDaaSPamClient:
                 f"Failed to fetch OAuth authentication token, status code: {response.status_code}"
             )
         except Exception as error:
-            failure = public_error(error, "fetching OAuth authentication token v2", locals().get("headers"),
-                                   locals().get("request"), locals().get("response"))
+            failure = public_error(
+                error,
+                "fetching OAuth authentication token v2",
+                locals().get("headers"),
+                locals().get("request"),
+                locals().get("response"),
+            )
         log_failure("fetching OAuth authentication token v2", failure)
         raise failure
 
@@ -384,8 +527,13 @@ class IDaaSPamClient:
                 f"Failed to get OAuth authorization session, status code: {response.status_code}"
             )
         except Exception as error:
-            failure = public_error(error, "getting OAuth authorization session", locals().get("headers"),
-                                   locals().get("request"), locals().get("response"))
+            failure = public_error(
+                error,
+                "getting OAuth authorization session",
+                locals().get("headers"),
+                locals().get("request"),
+                locals().get("response"),
+            )
         log_failure("getting OAuth authorization session", failure)
         raise failure
 
@@ -453,9 +601,11 @@ class IDaaSPamClient:
             if status == PamClientConstants.SESSION_STATUS_FAILED:
                 raise ClientException(
                     session_response.error_code if session_response.error_code is not None else "authorization_failed",
-                    session_response.error_description
-                    if session_response.error_description is not None
-                    else "OAuth authorization failed",
+                    (
+                        session_response.error_description
+                        if session_response.error_description is not None
+                        else "OAuth authorization failed"
+                    ),
                     request_id=session_response.request_id,
                 )
             if status == PamClientConstants.SESSION_STATUS_EXPIRED:
@@ -523,8 +673,13 @@ class IDaaSPamClient:
                 f"Failed to generate JWT authentication token, status code: {response.status_code}"
             )
         except Exception as error:
-            failure = public_error(error, "generating JWT authentication token", locals().get("headers"),
-                                   locals().get("request"), locals().get("response"))
+            failure = public_error(
+                error,
+                "generating JWT authentication token",
+                locals().get("headers"),
+                locals().get("request"),
+                locals().get("response"),
+            )
         log_failure("generating JWT authentication token", failure)
         raise failure
 
@@ -575,8 +730,13 @@ class IDaaSPamClient:
                 f"Failed to obtain JWT authentication token, status code: {response.status_code}"
             )
         except Exception as error:
-            failure = public_error(error, "obtaining JWT authentication token", locals().get("headers"),
-                                   locals().get("request"), locals().get("response"))
+            failure = public_error(
+                error,
+                "obtaining JWT authentication token",
+                locals().get("headers"),
+                locals().get("request"),
+                locals().get("response"),
+            )
         log_failure("obtaining JWT authentication token", failure)
         raise failure
 
@@ -613,8 +773,11 @@ class IDaaSPamClient:
             )
         except Exception as error:
             failure = public_error(
-                error, "obtaining JWT authentication token by derived short token",
-                locals().get("headers"), locals().get("request"), locals().get("response"),
+                error,
+                "obtaining JWT authentication token by derived short token",
+                locals().get("headers"),
+                locals().get("request"),
+                locals().get("response"),
             )
         log_failure("obtaining JWT authentication token by derived short token", failure)
         raise failure
@@ -673,8 +836,13 @@ class IDaaSPamClient:
                 )
             raise IDaaSUnexpectedException(f"Failed to list authentication tokens, status code: {response.status_code}")
         except Exception as error:
-            failure = public_error(error, "listing authentication tokens", locals().get("headers"),
-                                   locals().get("request"), locals().get("response"))
+            failure = public_error(
+                error,
+                "listing authentication tokens",
+                locals().get("headers"),
+                locals().get("request"),
+                locals().get("response"),
+            )
         log_failure("listing authentication tokens", failure)
         raise failure
 
@@ -699,8 +867,13 @@ class IDaaSPamClient:
                 f"Failed to reinstate authentication token, status code: {response.status_code}"
             )
         except Exception as error:
-            failure = public_error(error, "reinstating authentication token", locals().get("headers"),
-                                   locals().get("request"), locals().get("response"))
+            failure = public_error(
+                error,
+                "reinstating authentication token",
+                locals().get("headers"),
+                locals().get("request"),
+                locals().get("response"),
+            )
         log_failure("reinstating authentication token", failure)
         raise failure
 
@@ -729,8 +902,13 @@ class IDaaSPamClient:
                 f"Failed to reinstate authentication token by consumer, status code: {response.status_code}"
             )
         except Exception as error:
-            failure = public_error(error, "reinstating authentication token by consumer", locals().get("headers"),
-                                   locals().get("request"), locals().get("response"))
+            failure = public_error(
+                error,
+                "reinstating authentication token by consumer",
+                locals().get("headers"),
+                locals().get("request"),
+                locals().get("response"),
+            )
         log_failure("reinstating authentication token by consumer", failure)
         raise failure
 
@@ -755,8 +933,13 @@ class IDaaSPamClient:
                 f"Failed to revoke authentication token, status code: {response.status_code}"
             )
         except Exception as error:
-            failure = public_error(error, "revoking authentication token", locals().get("headers"),
-                                   locals().get("request"), locals().get("response"))
+            failure = public_error(
+                error,
+                "revoking authentication token",
+                locals().get("headers"),
+                locals().get("request"),
+                locals().get("response"),
+            )
         log_failure("revoking authentication token", failure)
         raise failure
 
@@ -785,8 +968,13 @@ class IDaaSPamClient:
                 f"Failed to revoke authentication token by consumer, status code: {response.status_code}"
             )
         except Exception as error:
-            failure = public_error(error, "revoking authentication token by consumer", locals().get("headers"),
-                                   locals().get("request"), locals().get("response"))
+            failure = public_error(
+                error,
+                "revoking authentication token by consumer",
+                locals().get("headers"),
+                locals().get("request"),
+                locals().get("response"),
+            )
         log_failure("revoking authentication token by consumer", failure)
         raise failure
 
@@ -810,8 +998,13 @@ class IDaaSPamClient:
                 f"Failed to validate authentication token, status code: {response.status_code}"
             )
         except Exception as error:
-            failure = public_error(error, "validating authentication token", locals().get("headers"),
-                                   locals().get("request"), locals().get("response"))
+            failure = public_error(
+                error,
+                "validating authentication token",
+                locals().get("headers"),
+                locals().get("request"),
+                locals().get("response"),
+            )
         log_failure("validating authentication token", failure)
         raise failure
 

@@ -15,7 +15,7 @@ from cloud_idaas.pam_client.idaas_pam_client import IDaaSPamClient
 from importlib import metadata  # isort: skip
 
 try:
-    __version__ = metadata.version(__package__)
+    __version__ = metadata.version("cloud-idaas-pam-client")
 except metadata.PackageNotFoundError:
     # Case where package metadata is not available.
     __version__ = ""
