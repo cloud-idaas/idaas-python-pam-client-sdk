@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cloud-idaas-pam-client"
-version = "0.0.5b0"
+version = "0.0.6b0"
 description = "Python SDK for IDaaS (Identity as a Service) PAM Client"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -15,7 +15,7 @@ authors = [
     {name = "AlibabaCloud IDaaS Team", email = "cloudidaas@list.alibaba-inc.com"}
 ]
 dependencies = [
-    "cloud-idaas-core>=0.0.7b0",
+    "cloud-idaas-core>=0.0.8b0",
     "alibabacloud-eiam-developerapi20220225>=1.8.0",
 ]
 
@@ -26,8 +26,8 @@ test = [
     "pytest-mock>=3.10.0",
 ]
 
-[tool.setuptools]
-packages = ["cloud_idaas.pam_client"]
+[tool.setuptools.packages.find]
+include = ["cloud_idaas.pam_client*"]
 
 [tool.ruff]
 line-length = 120

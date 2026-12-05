@@ -2,6 +2,7 @@
 include README.md
 include LICENSE
 include pyproject.toml
+include CHANGELOG.md
 
 # Include all Python files in the cloud_idaas package
 recursive-include cloud_idaas *.py
@@ -12,6 +13,7 @@ exclude pytest.ini
 exclude uv.lock
 exclude MANIFEST.in
 recursive-exclude tests *
+recursive-exclude openspec *
 recursive-exclude samples *
 recursive-exclude .github *
 recursive-exclude .vscode *

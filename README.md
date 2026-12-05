@@ -3,6 +3,7 @@
 [![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Development Status](https://img.shields.io/badge/status-Beta-orange)](https://pypi.org/project/cloud-idaas-pam-client/)
+[![Version](https://img.shields.io/badge/version-0.0.6b0-blue)](https://pypi.org/project/cloud-idaas-pam-client/)
 
 [简体中文](README_zh.md)
 
@@ -16,11 +17,13 @@ Python SDK for IDaaS (Identity as a Service) PAM (Privileged Access Management) 
 - **OAuth 2LO / 3LO**: Support for both M2M (client credentials) and user federation (authorization code) flows, including an end-to-end 3LO authorization helper
 - **Authentication Token Lifecycle Management**: Support for generating, querying, revoking, reinstating, and validating authentication tokens
 
+`IDaaSPamClient.obtain_access_credential(role_external_id, duration_seconds=None)` obtains cloud role credentials as a field-preserving dictionary. Optional fields are omitted when absent; invalid present fields raise `CredentialException`.
+
 ## Requirements
 
 - Python >= 3.9
 - Dependencies:
-  - cloud-idaas-core >= 0.0.7b0
+  - cloud-idaas-core >= 0.0.8b0
   - alibabacloud-eiam-developerapi20220225 >= 1.8.0
 
 ## Installation

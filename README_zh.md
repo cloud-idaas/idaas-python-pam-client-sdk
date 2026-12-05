@@ -3,6 +3,7 @@
 [![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Development Status](https://img.shields.io/badge/status-Beta-orange)](https://pypi.org/project/cloud-idaas-pam-client/)
+[![Version](https://img.shields.io/badge/version-0.0.6b0-blue)](https://pypi.org/project/cloud-idaas-pam-client/)
 
 简体中文 | [English](README.md)
 
@@ -16,11 +17,13 @@ IDaaS (Identity as a Service) PAM (Privileged Access Management) 客户端 Pytho
 - **OAuth 2LO / 3LO**：支持 M2M（客户端凭据）与用户联合（授权码）两种授权流程，并提供端到端的 3LO 授权编排
 - **认证令牌生命周期管理**：支持生成、查询、吊销、恢复和验证认证令牌
 
+`IDaaSPamClient.obtain_access_credential(role_external_id, duration_seconds=None)` 获取云账号角色凭证并返回保留原始字段结构的字典。可选字段缺失时不会补值；存在但类型或内容无效的字段会触发 `CredentialException`。
+
 ## 环境要求
 
 - Python >= 3.9
 - 依赖项：
-  - cloud-idaas-core >= 0.0.7b0
+  - cloud-idaas-core >= 0.0.8b0
   - alibabacloud-eiam-developerapi20220225 >= 1.8.0
 
 ## 安装

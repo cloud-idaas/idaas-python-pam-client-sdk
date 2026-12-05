@@ -1,9 +1,25 @@
 """Preserve HTTP error metadata before the Tea client parses the response."""
 
 from collections.abc import Mapping
+from json import JSONDecodeError
 from types import FunctionType
 
 from cloud_idaas.core import CredentialException
+
+_OBTAIN_STS_ACTION = "ObtainCloudAccountRoleAccessCredential"
+
+
+class _MissingStsResponse(CredentialException):
+    """The HTTP response lacked a STS credential body."""
+
+    def __init__(self, status, headers, request_id=None):
+        super().__init__(
+            "InvalidCredentialResponse",
+            "Missing cloud account role credential",
+            request_id=request_id,
+        )
+        self.status_code = status
+        self.headers = headers
 
 
 class _ResponseError(CredentialException):
@@ -48,12 +64,13 @@ def _with_core(function, core):
     )
 
 
-def call_with_error_metadata(method, *args):
+def call_with_error_metadata(method, action, *args):
     """Run the vendor method with a request-local view of its transport."""
     function = method.__func__
     vendor_core = function.__globals__["DaraCore"]
     response_status = None
     response_headers = None
+    response_body_absent = False
 
     class RequestCore(vendor_core):
         @staticmethod
@@ -67,23 +84,31 @@ def call_with_error_metadata(method, *args):
     class ResponseAwareCore(vendor_core):
         @staticmethod
         def do_action(request, runtime):
-            nonlocal response_status, response_headers
+            nonlocal response_status, response_headers, response_body_absent
             response_status = response_headers = None
+            response_body_absent = False
             # A false value would make Darabonba fall back to its DEBUG environment setting.
             response = dispatch(request, {**(runtime or {}), "debug": "off"})
             response_status = response.status_code
             response_headers = response.headers
+            response_body_absent = getattr(response, "body", None) is None
             return response
 
     # Tea has no per-client transport hook for these methods. Rebind only this
     # invocation, leaving signing, retry options and other clients untouched.
     invoke = _with_core(function, ResponseAwareCore)
     try:
-        response = invoke(method.__self__, *args)
+        response = invoke(method.__self__, action, *args)
     except Exception as error:
         if response_status is None or not 200 <= response_status < 600:
             raise
-        failure = _ResponseError(response_status, response_headers, error)
+        source = getattr(error, "inner_exception", None) or error
+        parse_error = source if isinstance(source, JSONDecodeError) else getattr(source, "__context__", None)
+        empty_json = isinstance(parse_error, JSONDecodeError) and not parse_error.doc.strip()
+        if action == _OBTAIN_STS_ACTION and response_status == 200 and (response_body_absent or empty_json):
+            failure = _MissingStsResponse(response_status, response_headers)
+        else:
+            failure = _ResponseError(response_status, response_headers, error)
     else:
         if response_status is not None and 300 <= response_status < 400:
             raise _ResponseError(response_status, response_headers)
