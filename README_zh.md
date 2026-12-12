@@ -3,7 +3,7 @@
 [![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Development Status](https://img.shields.io/badge/status-Beta-orange)](https://pypi.org/project/cloud-idaas-pam-client/)
-[![Version](https://img.shields.io/badge/version-0.0.6b0-blue)](https://pypi.org/project/cloud-idaas-pam-client/)
+[![Version](https://img.shields.io/badge/version-0.0.7b0-blue)](https://pypi.org/project/cloud-idaas-pam-client/)
 
 简体中文 | [English](README.md)
 
@@ -25,6 +25,8 @@ IDaaS (Identity as a Service) PAM (Privileged Access Management) 客户端 Pytho
 - 依赖项：
   - cloud-idaas-core >= 0.0.8b0
   - alibabacloud-eiam-developerapi20220225 >= 1.8.0
+
+此版本配套 Core `0.0.9b0` 时，会在异常中保留符合条件的 `Retry-After` 内部诊断。PAM API 的业务请求由调用方决定是否重试。
 
 ## 安装
 
@@ -51,7 +53,7 @@ pip install cloud-idaas-pam-client
     "clientId": "your-client-id",
     "issuer": "your-idaas-issuer-url",
     "tokenEndpoint": "your-idaas-token-endpoint",
-    "scope": "your-audience|your-permission",
+    "scope": "urn:cloud:idaas:pam|.all",
     "developerApiEndpoint": "https://your-pam-endpoint.example.com",
     "authnConfiguration": {
         "identityType": "CLIENT",
@@ -61,7 +63,7 @@ pip install cloud-idaas-pam-client
 }
 ```
 
-请将 `scope` 替换为已授权的目标受众和权限。PAM 端点支持主机名或 HTTPS URL。
+请先为应用授予 `urn:cloud:idaas:pam|.all`。默认构造的 `IDaaSPamClient()` 会向 Core 请求此 scope 的凭据。PAM 端点支持主机名或 HTTPS URL。
 
 ### 2. 环境变量
 
@@ -499,7 +501,7 @@ token = pam_client.fetch_oauth_authentication_token("your-credential-identifier"
 #     scope="your-scope"
 # )
 
-print(f"OAuth Token: {token}")
+print("已获取 OAuth 令牌：", bool(token))
 ```
 
 ### 获取 OAuth 认证令牌（2LO，旧版兼容）

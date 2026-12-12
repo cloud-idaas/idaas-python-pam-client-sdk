@@ -3,7 +3,7 @@
 [![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Development Status](https://img.shields.io/badge/status-Beta-orange)](https://pypi.org/project/cloud-idaas-pam-client/)
-[![Version](https://img.shields.io/badge/version-0.0.6b0-blue)](https://pypi.org/project/cloud-idaas-pam-client/)
+[![Version](https://img.shields.io/badge/version-0.0.7b0-blue)](https://pypi.org/project/cloud-idaas-pam-client/)
 
 [简体中文](README_zh.md)
 
@@ -25,6 +25,8 @@ Python SDK for IDaaS (Identity as a Service) PAM (Privileged Access Management) 
 - Dependencies:
   - cloud-idaas-core >= 0.0.8b0
   - alibabacloud-eiam-developerapi20220225 >= 1.8.0
+
+With Core `0.0.9b0`, eligible `Retry-After` hints are retained as internal diagnostics. Callers decide when to retry a PAM API request.
 
 ## Installation
 
@@ -51,7 +53,7 @@ Create a configuration file at `~/.cloud_idaas/client-config.json`:
     "clientId": "your-client-id",
     "issuer": "your-idaas-issuer-url",
     "tokenEndpoint": "your-idaas-token-endpoint",
-    "scope": "your-audience|your-permission",
+    "scope": "urn:cloud:idaas:pam|.all",
     "developerApiEndpoint": "https://your-pam-endpoint.example.com",
     "authnConfiguration": {
         "identityType": "CLIENT",
@@ -61,7 +63,7 @@ Create a configuration file at `~/.cloud_idaas/client-config.json`:
 }
 ```
 
-Replace `scope` with the granted audience and permission. The PAM endpoint accepts a hostname or an HTTPS URL.
+Grant the application `urn:cloud:idaas:pam|.all` before initializing Core. The default `IDaaSPamClient()` requests credentials for this scope. The PAM endpoint accepts a hostname or an HTTPS URL.
 
 ### 2. Environment Variables
 
@@ -499,7 +501,7 @@ token = pam_client.fetch_oauth_authentication_token("your-credential-identifier"
 #     scope="your-scope"
 # )
 
-print(f"OAuth Token: {token}")
+print("OAuth token received:", bool(token))
 ```
 
 ### Fetch OAuth Authentication Token (2LO, legacy)

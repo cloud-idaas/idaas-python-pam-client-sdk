@@ -6,6 +6,8 @@ from types import FunctionType
 
 from cloud_idaas.core import CredentialException
 
+from ._diagnostics import _retry_metadata
+
 _OBTAIN_STS_ACTION = "ObtainCloudAccountRoleAccessCredential"
 
 
@@ -70,6 +72,7 @@ def call_with_error_metadata(method, action, *args):
     vendor_core = function.__globals__["DaraCore"]
     response_status = None
     response_headers = None
+    response_hint = None
     response_body_absent = False
 
     class RequestCore(vendor_core):
@@ -84,13 +87,21 @@ def call_with_error_metadata(method, action, *args):
     class ResponseAwareCore(vendor_core):
         @staticmethod
         def do_action(request, runtime):
-            nonlocal response_status, response_headers, response_body_absent
+            nonlocal response_status, response_headers, response_hint, response_body_absent
             response_status = response_headers = None
+            response_hint = None
             response_body_absent = False
             # A false value would make Darabonba fall back to its DEBUG environment setting.
             response = dispatch(request, {**(runtime or {}), "debug": "off"})
             response_status = response.status_code
             response_headers = response.headers
+            if _retry_metadata is not None:
+                raw = getattr(getattr(response, "response", None), "raw", None)
+                original_headers = getattr(raw, "headers", None)
+                response_hint = _retry_metadata.retry_hint(
+                    response_status, original_headers if isinstance(original_headers, Mapping) else response_headers,
+                    "pam",
+                )
             response_body_absent = getattr(response, "body", None) is None
             return response
 
@@ -109,6 +120,9 @@ def call_with_error_metadata(method, action, *args):
             failure = _MissingStsResponse(response_status, response_headers)
         else:
             failure = _ResponseError(response_status, response_headers, error)
+            if _retry_metadata is not None:
+                _retry_metadata.attach_retry_hint(failure, response_hint)
+                failure._retry_hint_sampled = True
     else:
         if response_status is not None and 300 <= response_status < 400:
             raise _ResponseError(response_status, response_headers)

@@ -13,6 +13,14 @@ from cloud_idaas.core import (
 )
 from cloud_idaas.core.util import sanitize_diagnostic
 
+try:
+    import cloud_idaas.core.http._retry_hint as _retry_metadata
+except ModuleNotFoundError as error:
+    if error.name != "cloud_idaas.core.http._retry_hint":
+        raise
+    _retry_metadata = None
+
+
 logger = logging.getLogger(__name__)
 
 _SENSITIVE_ALIAS_VALUE = re.compile(
@@ -66,6 +74,29 @@ def request_id(data, headers):
 
 
 def public_error(error, operation, headers=None, request=None, response=None):
+    failure = _project_public_error(error, operation, headers, request, response)
+    if _retry_metadata is None:
+        return failure
+    source = error
+    retry_headers = []
+    for _ in range(5):
+        _retry_metadata.copy_retry_metadata(source, failure)
+        if getattr(source, "_retry_hint_sampled", False) is True:
+            return failure
+        retry_headers.append(getattr(source, "headers", None))
+        inner = source.cause if isinstance(source, CacheException) else getattr(source, "inner_exception", None)
+        if not isinstance(inner, Exception) or inner is source:
+            break
+        source = inner
+    retry_headers.append(getattr(response, "headers", None))
+    for candidate in retry_headers:
+        if getattr(failure, "_retry_hint", None) is not None:
+            break
+        _retry_metadata.attach_retry_hint(failure, _retry_metadata.retry_hint(failure.status_code, candidate, "pam"))
+    return failure
+
+
+def _project_public_error(error, operation, headers=None, request=None, response=None):
     original = error
     for _ in range(4):
         inner = error.cause if isinstance(error, CacheException) else getattr(error, "inner_exception", None)

@@ -4,6 +4,7 @@ import concurrent.futures
 import io
 import json
 import threading
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -33,6 +34,42 @@ def error_response(status, body):
     response.headers = {"content-type": "application/json"}
     response.body = io.BytesIO(body if isinstance(body, bytes) else json.dumps(body).encode())
     return response
+
+
+def test_sts_retry_hint_survives_the_tea_error_projection(monkeypatch):
+    _retry_hint = pytest.importorskip("cloud_idaas.core.http._retry_hint")
+
+    monkeypatch.setattr(_retry_hint.time, "monotonic", lambda: 100.0)
+    response = error_response(503, b"not a JSON response")
+    response.headers["Retry-After"] = "120"
+    client = IDaaSPamClient("https://pam.validation.invalid", "idaas-offline", Provider())
+    with patch.object(DaraCore, "do_action", return_value=response) as transport:
+        with pytest.raises(ServerException) as caught:
+            client.obtain_access_credential("role-a")
+    transport.assert_called_once()
+    assert caught.value.status_code == 503
+    assert caught.value._retry_hint.not_before == 220
+
+
+def test_sts_uses_unfolded_retry_headers_only_once():
+    from urllib3._collections import HTTPHeaderDict
+
+    retry_metadata = pytest.importorskip("cloud_idaas.core.http._retry_hint")
+    original_headers = HTTPHeaderDict([("Retry-After", "1"), ("Retry-After", "2")])
+    response = error_response(503, b"not a JSON response")
+    response.headers = dict(original_headers)
+    response.response = SimpleNamespace(raw=SimpleNamespace(headers=original_headers))
+    client = IDaaSPamClient("https://pam.validation.invalid", "idaas-offline", Provider())
+    with (
+        patch.object(DaraCore, "do_action", return_value=response),
+        patch.object(retry_metadata, "retry_hint", wraps=retry_metadata.retry_hint) as parse,
+        pytest.raises(ServerException) as caught,
+    ):
+        client.obtain_access_credential("role-a")
+    assert caught.value.status_code == 503
+    assert not hasattr(caught.value, "_retry_hint")
+    parse.assert_called_once_with(503, original_headers, "pam")
+    assert parse.call_args.args[1] is original_headers
 
 
 @pytest.mark.parametrize("token", [None, "", " \t "])
