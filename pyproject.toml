@@ -15,7 +15,7 @@ authors = [
     {name = "AlibabaCloud IDaaS Team", email = "cloudidaas@list.alibaba-inc.com"}
 ]
 dependencies = [
-    "cloud-idaas-core>=0.0.8b0",
+    "cloud-idaas-core>=0.0.9b0",
     "alibabacloud-eiam-developerapi20220225>=1.8.0",
 ]
 

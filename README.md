@@ -23,7 +23,7 @@ Python SDK for IDaaS (Identity as a Service) PAM (Privileged Access Management) 
 
 - Python >= 3.9
 - Dependencies:
-  - cloud-idaas-core >= 0.0.8b0
+  - cloud-idaas-core >= 0.0.9b0
   - alibabacloud-eiam-developerapi20220225 >= 1.8.0
 
 With Core `0.0.9b0`, eligible `Retry-After` hints are retained as internal diagnostics. Callers decide when to retry a PAM API request.

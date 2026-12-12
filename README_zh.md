@@ -23,7 +23,7 @@ IDaaS (Identity as a Service) PAM (Privileged Access Management) 客户端 Pytho
 
 - Python >= 3.9
 - 依赖项：
-  - cloud-idaas-core >= 0.0.8b0
+  - cloud-idaas-core >= 0.0.9b0
   - alibabacloud-eiam-developerapi20220225 >= 1.8.0
 
 此版本配套 Core `0.0.9b0` 时，会在异常中保留符合条件的 `Retry-After` 内部诊断。PAM API 的业务请求由调用方决定是否重试。

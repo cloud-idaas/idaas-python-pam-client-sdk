@@ -2,6 +2,7 @@
 
 ## Unreleased (0.0.7b0)
 
+- Require Core 0.0.9b0 or later.
 - Preserve eligible Retry-After diagnostics with Core 0.0.9b0. When a response has duplicate Retry-After fields, ignore the hint and retain the HTTP error. Callers control PAM API retries.
 
 ## 0.0.6b0
