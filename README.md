@@ -3,7 +3,7 @@
 [![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Development Status](https://img.shields.io/badge/status-Beta-orange)](https://pypi.org/project/cloud-idaas-pam-client/)
-[![Version](https://img.shields.io/badge/version-0.0.7b0-blue)](https://pypi.org/project/cloud-idaas-pam-client/)
+[![Version](https://img.shields.io/badge/version-0.0.8b0-blue)](https://pypi.org/project/cloud-idaas-pam-client/)
 
 [简体中文](README_zh.md)
 
@@ -23,10 +23,22 @@ Python SDK for IDaaS (Identity as a Service) PAM (Privileged Access Management) 
 
 - Python >= 3.9
 - Dependencies:
-  - cloud-idaas-core >= 0.0.9b0
+  - cloud-idaas-core >= 0.0.10b0
   - alibabacloud-eiam-developerapi20220225 >= 1.8.0
 
-With Core `0.0.9b0`, eligible `Retry-After` hints are retained as internal diagnostics. Callers decide when to retry a PAM API request.
+## Upgrading to 0.0.8b0
+
+Use `cloud-idaas-core>=0.0.10b0`. A valid PAM `error_code` such as `service_unavailable` may replace a fallback such as `PamServerError`. Use `status_code` or the HTTP exception type (`ClientException` for 4xx, `ServerException` for 5xx) to check status. A POP 200 with top-level `code=401` and no business payload is treated as a 401 client error.
+
+Pass caught errors to `classify_error(exc)` from `cloud_idaas.core`. The result includes `kind`, `is_throttling`, `is_retryable` and the available `request_id` from the response body or headers such as `X-IDaaS-Request-Id`. A 400 `Throttling.User` is throttling.
+
+PAM makes one API attempt, including for STS queries. A valid `Retry-After` is retained as diagnostic metadata. Even if `is_retryable` is true, check that replaying the operation is safe before retrying. Core token warmup and Akless STS retries have separate policies.
+
+### Tea OpenAPI compatibility
+
+The final PAM request carries one `User-Agent`, unchanged from the value chosen before signing. A valid explicit request header takes precedence over `userAgent`, followed by the default starting with `idaas-python-pam-client-sdk/<version>`. Overrides must be printable ASCII and at most 512 bytes. Invalid values fall back safely. The transport adds no `AlibabaCloud` or `TeaDSL` wrapper and ignores `ALIBABA_CLOUD_USER_AGENT`. Each request preserves Bearer authentication without changing other clients or shared Core token requests.
+
+No dependency pin, downgrade or narrower version range is needed. Compatibility checks cover `alibabacloud-tea-openapi` 0.4.8 and 0.4.9 separately. The independent `latest` check in `idaas-sdk-integration-tests/harness/tea_latest.py` resolves the newest stable release installable for this Python runtime and dependency set on each run, records the imported version and repeats the same checks even when versions match.
 
 ## Installation
 
