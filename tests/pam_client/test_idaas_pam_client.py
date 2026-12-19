@@ -669,7 +669,8 @@ class TestGetApiKey:
         assert exc_info.value.error_code == "invalid_request"
         assert exc_info.value.request_id == "req_123"
         assert exc_info.value.status_code == 400
-        assert "Invalid credential identifier" in str(exc_info.value)
+        assert "Invalid credential identifier" in exc_info.value.error_message
+        assert "Invalid credential identifier" not in str(exc_info.value)
 
     @patch("cloud_idaas.pam_client.idaas_pam_client.IDaaSCredentialProviderFactory")
     @patch("cloud_idaas.pam_client._developer_api_client.DeveloperApiClient")
@@ -698,7 +699,9 @@ class TestGetApiKey:
             client.get_api_key("test_credential_identifier")
         failure = exc_info.value
         assert (failure.status_code, failure.error_code, failure.request_id) == (500, "internal_error", "req_role_500")
-        assert "Backend unavailable" in str(failure)
+        assert "Backend unavailable" in failure.error_message
+        assert "example-private-value" not in failure.error_message
+        assert "Backend unavailable" not in str(failure)
         assert "example-private-value" not in str(failure)
         assert failure.cause is failure.__cause__ is failure.__context__ is None
 
@@ -1387,3 +1390,149 @@ def test_pam_preserves_upstream_token_provider_diagnostics():
     assert (error.status_code, error.error_code, error.request_id) == (400, "InvalidGrant", "request-token-provider")
     assert error.error_message == "Authorization expired, refreshToken=<redacted>"
     assert error.cause is error.__cause__ is error.__context__ is None
+
+
+def test_pam_client_wire_user_agent_strips_official_prefix_and_puts_pam_first():
+    from cloud_idaas.core import HttpConfiguration, UserAgentConfig
+
+    provider = Mock()
+    provider.get_bearer_token.return_value = "example-bearer"
+    http_config = HttpConfiguration.from_dict(
+        {"userAgentHostname": "pam-worker", "userAgentApplicationName": "pam-app"}
+    )
+    client = IDaaSPamClient("pam.example", "instance", provider, http_configuration=http_config)
+    captured_requests = []
+
+    def fake_do_action(request, runtime):
+        captured_requests.append(request)
+        return TestGetApiKey.wire_response(
+            200,
+            {"credentialContent": {"apiKeyContent": {"apiKey": "synthetic-key"}}},
+        )
+
+    with patch.object(DaraCore, "do_action", side_effect=fake_do_action):
+        assert client.get_api_key("credential") == "synthetic-key"
+
+    assert len(captured_requests) == 1
+    headers = captured_requests[0].headers
+    ua_keys = [key for key in headers if key.lower() == "user-agent"]
+    assert len(ua_keys) == 1
+    ua = headers[ua_keys[0]]
+    pam_component = "/".join(UserAgentConfig.component("idaas-python-pam-client-sdk", "cloud-idaas-pam-client"))
+    core_component = "/".join(UserAgentConfig.component("idaas-python-core-sdk", "cloud-idaas-core"))
+    assert ua.startswith(f"{pam_component} {core_component} Python/")
+    assert "OS(" in ua
+    assert "hostname/pam-worker" in ua and "app/pam-app" in ua
+    assert "AlibabaCloud" not in ua
+    assert "TeaDSL" not in ua
+
+
+def test_pam_client_inherits_factory_http_config_and_supports_builder_and_override():
+    from cloud_idaas.core import HttpConfiguration
+
+    provider = Mock()
+    provider.get_bearer_token.return_value = "example-bearer"
+    factory_http = HttpConfiguration.from_dict({"userAgent": "factory-pam/1.0"})
+
+    with patch("cloud_idaas.pam_client.idaas_pam_client.IDaaSCredentialProviderFactory") as mock_factory:
+        mock_factory.get_client_config.return_value = SimpleNamespace(
+            developer_api_endpoint="pam.example",
+            idaas_instance_id="instance",
+            client_id="client",
+            token_endpoint="https://example.test/oauth2/token",
+            http_configuration=factory_http,
+        )
+        mock_factory.get_idaas_credential_provider_by_scope.return_value = provider
+        inherited_client = IDaaSPamClient()
+
+    captured = []
+
+    def fake_do_action(request, runtime):
+        captured.append(request)
+        return TestGetApiKey.wire_response(
+            200,
+            {"credentialContent": {"apiKeyContent": {"apiKey": "synthetic-key"}}},
+        )
+
+    with patch.object(DaraCore, "do_action", side_effect=fake_do_action):
+        inherited_client.get_api_key("credential")
+    assert captured[-1].headers["user-agent"] == "factory-pam/1.0"
+
+    bad_config = HttpConfiguration.from_dict({"userAgent": "bad\r\noverride", "userAgentHostname": "bad\r\nhost"})
+    built_client = (
+        IDaaSPamClient.builder()
+        .developer_api_endpoint("pam.example")
+        .idaas_instance_id("instance")
+        .credential_provider(provider)
+        .http_configuration(bad_config)
+        .build()
+    )
+    with patch.object(DaraCore, "do_action", side_effect=fake_do_action):
+        built_client.get_api_key("credential")
+    fallback_ua = captured[-1].headers["user-agent"]
+    assert fallback_ua.startswith("idaas-python-pam-client-sdk/")
+    assert "hostname/badhost" in fallback_ua
+    assert "\r" not in fallback_ua and "\n" not in fallback_ua
+
+
+def test_developer_api_client_normalizes_invalid_and_duplicate_explicit_user_agent():
+    from alibabacloud_tea_openapi.models import OpenApiRequest
+    from darabonba.runtime import RuntimeOptions
+
+    provider = Mock()
+    provider.get_bearer_token.return_value = "example-bearer"
+    client = IDaaSPamClient("pam.example", "instance", provider)
+    captured = []
+
+    def fake_do_action(request, runtime):
+        captured.append(request)
+        return TestGetApiKey.wire_response(
+            200,
+            {"credentialContent": {"apiKeyContent": {"apiKey": "synthetic-key"}}},
+        )
+
+    req = OpenApiRequest(headers={"User-Agent": "bad\r\nHeader: x", "user-agent": "explicit/2.0"})
+    with patch.object(DaraCore, "do_action", side_effect=fake_do_action):
+        client._client.do_roarequest(
+            "GetApiKey", "2022-02-25", "HTTPS", "GET", "Anonymous", "/test", "json", req, RuntimeOptions()
+        )
+    assert captured[-1].headers["user-agent"] == "explicit/2.0"
+
+    invalid_req = OpenApiRequest(headers={"User-Agent": "bad\r\nHeader: x"})
+    with patch.object(DaraCore, "do_action", side_effect=fake_do_action):
+        client._client.do_roarequest(
+            "GetApiKey", "2022-02-25", "HTTPS", "GET", "Anonymous", "/test", "json", invalid_req, RuntimeOptions()
+        )
+    assert captured[-1].headers["user-agent"].startswith("idaas-python-pam-client-sdk/")
+    assert "AlibabaCloud" not in captured[-1].headers["user-agent"]
+
+
+def test_explicit_endpoint_with_default_provider_inherits_http_privacy_settings():
+    from cloud_idaas.core import HttpConfiguration
+
+    http = HttpConfiguration()
+    http.user_agent_hostname_enabled = False
+    http.user_agent = "configured-pam/1"
+    identity = SimpleNamespace(
+        http_configuration=http,
+        developer_api_endpoint="pam.example",
+        idaas_instance_id="instance",
+        client_id="app",
+        token_endpoint="https://token.example",
+    )
+    factory = "cloud_idaas.pam_client.idaas_pam_client.IDaaSCredentialProviderFactory"
+    with patch(factory + ".get_client_config", return_value=identity), patch(
+        factory + ".get_idaas_credential_provider_by_scope", return_value=Mock()
+    ):
+        client = IDaaSPamClient("pam.example", "instance")
+    assert client._client._global_parameters.headers["user-agent"] == "configured-pam/1"
+
+
+def test_developer_api_client_keeps_last_valid_override():
+    from alibabacloud_tea_openapi.models import OpenApiRequest
+
+    from cloud_idaas.pam_client._developer_api_client import DeveloperApiClient
+
+    request = OpenApiRequest(headers={"User-Agent": "keep/1", "user-agent": "bad\r\n"})
+    DeveloperApiClient._normalize_request_user_agent(request)
+    assert request.headers == {"user-agent": "keep/1"}

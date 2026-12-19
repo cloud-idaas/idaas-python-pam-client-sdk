@@ -68,7 +68,7 @@ def test_sts_uses_unfolded_retry_headers_only_once():
         client.obtain_access_credential("role-a")
     assert caught.value.status_code == 503
     assert not hasattr(caught.value, "_retry_hint")
-    parse.assert_called_once_with(503, original_headers, "pam")
+    parse.assert_called_once_with(503, original_headers, "pam", allow_any_status=True)
     assert parse.call_args.args[1] is original_headers
 
 
@@ -321,3 +321,40 @@ def test_sts_invalid_field_has_no_raw_response_in_exception_context():
     assert "offline-secret" not in str(captured.value)
     assert "offline-token" not in str(captured.value)
     assert getattr(client._sts_local, "value", None) is None
+
+
+@pytest.mark.parametrize(
+    "status,body,expected,trace",
+    [
+        (200, {"code": "401", "message": "untrusted detail"}, "401", "reqdaily_gateway"),
+        (200, {"code": 401, "traceId": "gateway", "metadata": {"status": "failed"}}, "401", "reqdaily_gateway"),
+        (500, {"Code": "gcp_oauth_Error", "Message": "INTERNAL_SENTINEL"}, "gcp_oauth_Error", "reqdaily_gateway"),
+        (400, {"error_code": "Throttling.Api", "Code": "ignored"}, "Throttling.Api", "reqdaily_gateway"),
+        (500, {"code": "InvalidParameter.OverLimit", "requestId": "reqpre_body"}, "InvalidParameter.OverLimit",
+         "reqpre_body"),
+        (503, b"invalid JSON", "HTTP_503", "reqdaily_gateway"),
+    ],
+)
+def test_pam_gateway_diagnostics_never_replay(status, body, expected, trace, caplog):
+    response = error_response(status, body)
+    response.headers["X-IDaaS-Request-Id"] = "reqdaily_gateway"
+    client = IDaaSPamClient("https://pam.validation.invalid", "idaas-offline", Provider())
+    with patch.object(DaraCore, "do_action", return_value=response) as transport:
+        with pytest.raises(ClientException if status < 500 else ServerException) as caught:
+            client.obtain_access_credential("role-a")
+    transport.assert_called_once()
+    assert caught.value.status_code == (401 if status == 200 else status)
+    assert (caught.value.error_code, caught.value.request_id) == (expected, trace)
+    assert "untrusted detail" not in caplog.text
+    assert "INTERNAL_SENTINEL" not in f"{caught.value!r} {caught.value} {caplog.text}"
+    if expected == "gcp_oauth_Error":
+        assert caught.value.error_message == "INTERNAL_SENTINEL"
+
+
+def test_pam_pop_code_with_real_business_data_is_not_an_auth_failure():
+    value = {"accessCredentialExpiresAt": 4070908800, "awsStsToken": {"futureOptionalField": "preserved"}}
+    response = error_response(200, {"code": 401, "traceId": "gateway", "cloudAccountRoleAccessCredential": value})
+    with patch.object(DaraCore, "do_action", return_value=response) as transport:
+        client = IDaaSPamClient("https://pam.validation.invalid", "idaas-offline", Provider())
+        assert client.obtain_access_credential("role-a") == value
+    transport.assert_called_once()

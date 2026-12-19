@@ -3,7 +3,7 @@
 [![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Development Status](https://img.shields.io/badge/status-Beta-orange)](https://pypi.org/project/cloud-idaas-pam-client/)
-[![Version](https://img.shields.io/badge/version-0.0.7b0-blue)](https://pypi.org/project/cloud-idaas-pam-client/)
+[![Version](https://img.shields.io/badge/version-0.0.8b0-blue)](https://pypi.org/project/cloud-idaas-pam-client/)
 
 简体中文 | [English](README.md)
 
@@ -23,10 +23,22 @@ IDaaS (Identity as a Service) PAM (Privileged Access Management) 客户端 Pytho
 
 - Python >= 3.9
 - 依赖项：
-  - cloud-idaas-core >= 0.0.9b0
+  - cloud-idaas-core >= 0.0.10b0
   - alibabacloud-eiam-developerapi20220225 >= 1.8.0
 
-此版本配套 Core `0.0.9b0` 时，会在异常中保留符合条件的 `Retry-After` 内部诊断。PAM API 的业务请求由调用方决定是否重试。
+## 升级到 0.0.8b0
+
+请搭配 `cloud-idaas-core>=0.0.10b0`。PAM 的 `error_code` 可能从 `PamServerError` 等兜底值变为 `service_unavailable` 等合法错误码。判断 HTTP 状态请使用 `status_code` 或异常类型（4xx 为 `ClientException`，5xx 为 `ServerException`）。POP 返回 HTTP 200、顶层 `code=401` 且无业务载荷时，按 401 客户端错误处理。
+
+从 `cloud_idaas.core` 导入 `classify_error`，传入捕获的异常即可查看 `kind`、`is_throttling`、`is_retryable` 和可用的 `request_id`。请求 ID 可来自响应体或 `X-IDaaS-Request-Id` 等响应头。例如，HTTP 400 的 `Throttling.User` 归为限流。
+
+PAM 每次业务调用仅尝试一次，包括查询 STS 凭据。有效的 `Retry-After` 作为内部诊断信息保留。即使 `is_retryable` 为真，也应先确认业务操作可安全重复执行，再决定是否重试。Core 令牌预热和 Akless STS 刷新分别采用各自的重试策略。
+
+### Tea OpenAPI 兼容性
+
+PAM 最终请求中只有一个 `User-Agent`，与签名前选定的值一致。合法的单次请求头优先于 `userAgent` 配置，最后使用以 `idaas-python-pam-client-sdk/<version>` 开头的默认值。自定义值须为可打印 ASCII，最长 512 字节，非法时安全回退。传输层不附加 `AlibabaCloud` 或 `TeaDSL` 包装，忽略 `ALIBABA_CLOUD_USER_AGENT`。每次请求分别处理，保留 Bearer 认证，不影响其他客户端或共享 Core 取票。
+
+无需锁版、降级或收窄依赖范围。兼容测试分别覆盖 `alibabacloud-tea-openapi` 0.4.8、0.4.9。独立的 `latest` 测试位于集成测试仓库 `idaas-sdk-integration-tests/harness/tea_latest.py`。每次运行时按当前 Python 环境和既有依赖范围解析可安装的最新稳定版，记录实际加载的版本，即使与固定版本相同也重复执行相同检查。
 
 ## 安装
 

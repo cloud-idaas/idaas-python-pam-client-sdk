@@ -44,7 +44,7 @@ def _identifier(value, secrets):
         value
         if safe == value
         and isinstance(value, str)
-        and 0 < len(value) <= 256
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", value)
         and value != "None"
         and not value.startswith(("[", "{"))
         else None
@@ -55,18 +55,26 @@ def _request_id(data, headers, secrets=()):
     values = {key.lower(): value for key, value in headers.items()} if isinstance(headers, Mapping) else {}
     for value in (
         data.get("request_id"),
-        data.get("requestId"),
         data.get("RequestId"),
+        data.get("requestId"),
         data.get("requestid"),
         data.get("RequestID"),
+        values.get("x-idaas-request-id"),
         values.get("x-acs-request-id"),
         values.get("x-acs-requestid"),
         values.get("x-request-id"),
+        values.get("x-ca-request-id"),
         values.get("request-id"),
     ):
         if result := _identifier(value, secrets):
             return result
     return None
+
+
+def error_code(value, secrets=()):
+    """Keep only protocol identifiers and three-digit error statuses."""
+    code = _identifier(value, secrets)
+    return code if code and re.fullmatch(r"(?:[A-Za-z][A-Za-z0-9._:-]{0,127}|[3-5][0-9]{2})", code) else None
 
 
 def request_id(data, headers):
@@ -92,7 +100,9 @@ def public_error(error, operation, headers=None, request=None, response=None):
     for candidate in retry_headers:
         if getattr(failure, "_retry_hint", None) is not None:
             break
-        _retry_metadata.attach_retry_hint(failure, _retry_metadata.retry_hint(failure.status_code, candidate, "pam"))
+        _retry_metadata.attach_retry_hint(
+            failure, _retry_metadata.retry_hint(failure.status_code, candidate, "pam", allow_any_status=True)
+        )
     return failure
 
 
@@ -129,8 +139,9 @@ def _project_public_error(error, operation, headers=None, request=None, response
         ),
         None,
     )
-    code = _identifier(
+    code = error_code(
         data.get("error")
+        or data.get("error_code")
         or data.get("Code")
         or data.get("code")
         or data.get("errorCode")

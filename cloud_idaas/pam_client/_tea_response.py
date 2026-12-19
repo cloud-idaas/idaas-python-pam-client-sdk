@@ -4,11 +4,17 @@ from collections.abc import Mapping
 from json import JSONDecodeError
 from types import FunctionType
 
-from cloud_idaas.core import CredentialException
+from cloud_idaas.core import ClientException, CredentialException
 
-from ._diagnostics import _retry_metadata
+from ._diagnostics import _retry_metadata, request_id
 
 _OBTAIN_STS_ACTION = "ObtainCloudAccountRoleAccessCredential"
+# Gateway diagnostics (traceId, requestId, etc.) do not constitute PAM business data.
+_PAYLOAD_FIELDS = (
+    "cloudAccountRoleAccessCredential", "credentialContent", "oauthAccessTokenContent",
+    "oauthAuthorizationSession", "jwtContent", "authenticationTokenId", "sessionId",
+    "sessionStatus", "entities", "totalCount", "active",
+)
 
 
 class _MissingStsResponse(CredentialException):
@@ -43,9 +49,10 @@ class _ResponseError(CredentialException):
             code = getattr(source, "code", None) if parsed else None
             if not code or code == "None":
                 code = f"HTTP_{status}"
-            detail = getattr(source, "message", None) if parsed else None
-            message = detail or f"Upstream returned HTTP {status} without a structured error response"
+            message = f"Upstream returned HTTP {status} without a structured error response"
         super().__init__(code, message, request_id=request_id)
+        if parsed:
+            self.error_message = getattr(source, "message", None) or message
 
 
 class _NoRedirectSession:
@@ -60,8 +67,19 @@ class _NoRedirectSession:
 
 
 def _with_core(function, core):
+    namespace = {**function.__globals__, "DaraCore": core}
+    vendor_agent = namespace.get("_UserAgent")
+    if vendor_agent is not None:
+        # Tea 0.4.9 wraps the merged header again after signing. Keep the signed
+        # value and leave credential handling and other Tea clients untouched.
+        class RequestUserAgent(vendor_agent):
+            @staticmethod
+            def apply_user_agent_for_auth_type_with_snapshot(*args, **kwargs) -> None:
+                """Keep the User-Agent selected before signing."""
+
+        namespace["_UserAgent"] = RequestUserAgent
     return FunctionType(
-        function.__code__, {**function.__globals__, "DaraCore": core},
+        function.__code__, namespace,
         function.__name__, function.__defaults__, function.__closure__,
     )
 
@@ -100,7 +118,7 @@ def call_with_error_metadata(method, action, *args):
                 original_headers = getattr(raw, "headers", None)
                 response_hint = _retry_metadata.retry_hint(
                     response_status, original_headers if isinstance(original_headers, Mapping) else response_headers,
-                    "pam",
+                    "pam", allow_any_status=True,
                 )
             response_body_absent = getattr(response, "body", None) is None
             return response
@@ -128,6 +146,13 @@ def call_with_error_metadata(method, action, *args):
             raise _ResponseError(response_status, response_headers)
         if response_status is not None and 200 <= response_status < 300:
             body = response.get("body")
+            if (
+                response_status == 200
+                and isinstance(body, Mapping)
+                and body.get("code") in (401, "401")
+                and not any(body.get(field) not in (None, "", {}) for field in _PAYLOAD_FIELDS)
+            ):
+                raise ClientException("401", "PAM authentication failed", request_id(body, response_headers), 401)
             if body is not None and not isinstance(body, Mapping):
                 raise _ResponseError(response_status, response_headers)
         return response

@@ -15,14 +15,16 @@ from cloud_idaas.core import (
     CloudCredentialUtil,
     ConfigException,
     CredentialException,
+    HttpConfiguration,
     HttpConstants,
     IDaaSCredentialProvider,
     IDaaSCredentialProviderFactory,
     IDaaSUnexpectedException,
     ServerException,
+    UserAgentConfig,
 )
 
-from ._diagnostics import log_failure, public_error, request_id, safe_message
+from ._diagnostics import error_code, log_failure, public_error, request_id, safe_message
 from ._tea_response import _OBTAIN_STS_ACTION, _MissingStsResponse
 from .domain.authentication_token import AuthenticationToken
 from .domain.jwt_content import JwtContent
@@ -43,11 +45,16 @@ class IDaaSPamClient:
         developer_api_endpoint: Optional[str] = None,
         idaas_instance_id: Optional[str] = None,
         credential_provider: Optional[IDaaSCredentialProvider] = None,
+        http_configuration: Optional[HttpConfiguration] = None,
     ):
         factory = IDaaSCredentialProviderFactory
         if developer_api_endpoint is not None:
             developer_api_endpoint = self._get_developer_api_endpoint(developer_api_endpoint)
-        uses_default_identity = developer_api_endpoint is None or idaas_instance_id is None
+        if idaas_instance_id is not None and (not isinstance(idaas_instance_id, str) or not idaas_instance_id.strip()):
+            raise ConfigException("IDaasInstanceId can not be empty")
+        uses_default_identity = (
+            developer_api_endpoint is None or idaas_instance_id is None or credential_provider is None
+        )
         identity = factory.get_client_config() if uses_default_identity else None
         endpoint = developer_api_endpoint if developer_api_endpoint is not None else identity.developer_api_endpoint
         instance_id = idaas_instance_id if idaas_instance_id is not None else identity.idaas_instance_id
@@ -62,15 +69,28 @@ class IDaaSPamClient:
         if credential_provider is None:
             raise ConfigException("CredentialProvider can not be empty")
         self._credential_provider = credential_provider
+        candidate_http = (
+            http_configuration
+            if http_configuration is not None
+            else (getattr(identity, "http_configuration", None) if identity is not None else None)
+        )
+        effective_http_config = candidate_http if isinstance(candidate_http, HttpConfiguration) else None
 
         try:
             # The OpenAPI client imports a library that reads cloud credentials at import time.
-            from alibabacloud_tea_openapi.models import Config
+            from alibabacloud_tea_openapi.models import Config, GlobalParameters
 
             from ._developer_api_client import DeveloperApiClient
 
+            ua_component = UserAgentConfig.component("idaas-python-pam-client-sdk", "cloud-idaas-pam-client")
+            user_agent = UserAgentConfig.get_user_agent_message(
+                effective_http_config,
+                primary_component=ua_component,
+            )
             config = Config()
             config.endpoint = self._developer_api_endpoint
+            config.user_agent = user_agent  # Prevent Tea from consulting ALIBABA_CLOUD_USER_AGENT.
+            config.global_parameters = GlobalParameters(headers={"user-agent": user_agent})
             self._sts_local = threading.local()
             self._client = DeveloperApiClient(config)
             self._client.do_roarequest = self._validated_roa_request(
@@ -127,21 +147,13 @@ class IDaaSPamClient:
             if isinstance(candidate, str) and re.fullmatch(r"[1-5][0-9]{2}", candidate):
                 status = int(candidate)
                 break
-        error_code = data.get("error") or data.get("Code")
-        if not isinstance(error_code, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,127}", error_code):
-            error_code = str(status)
-        request_id = data.get("request_id") or data.get("RequestId")
-        request_id_pattern = (
-            r"(?:[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}"
-            r"|[A-Fa-f0-9]{32}|req[_-][A-Za-z0-9_-]{1,124})"
-        )
-        if not isinstance(request_id, str) or not re.fullmatch(request_id_pattern, request_id):
-            request_id = None
+        code = error_code(data.get("error") or data.get("error_code") or data.get("Code") or data.get("code"))
+        trace = request_id(data, getattr(e, "headers", None))
         description = "PAM request failed"
         if 400 <= status < 500:
-            raise ClientException(error_code, description, request_id) from None
+            raise ClientException(code or str(status), description, trace, status) from None
         if 500 <= status < 600:
-            raise ServerException(error_code, description, request_id) from None
+            raise ServerException(code or str(status), description, trace, status) from None
         logger.error("PAM request failed while %s", operation)
         raise IDaaSUnexpectedException("PAM request failed") from None
 
@@ -1017,6 +1029,7 @@ class IDaaSPamClient:
             self._developer_api_endpoint = None
             self._idaas_instance_id = None
             self._credential_provider = None
+            self._http_configuration = None
 
         def developer_api_endpoint(self, developer_api_endpoint: str):
             self._developer_api_endpoint = developer_api_endpoint
@@ -1030,5 +1043,14 @@ class IDaaSPamClient:
             self._credential_provider = credential_provider
             return self
 
+        def http_configuration(self, http_configuration: HttpConfiguration):
+            self._http_configuration = http_configuration
+            return self
+
         def build(self):
-            return IDaaSPamClient(self._developer_api_endpoint, self._idaas_instance_id, self._credential_provider)
+            return IDaaSPamClient(
+                self._developer_api_endpoint,
+                self._idaas_instance_id,
+                self._credential_provider,
+                self._http_configuration,
+            )
